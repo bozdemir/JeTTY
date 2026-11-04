@@ -58,3 +58,12 @@ jetty-app = { path = "crates/jetty-app" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Debug and test builds: line numbers for our own code (backtraces still point
+# at file:line), no debug info for dependencies. Full debug info made every
+# test binary ~1 GB and the target dir grew past 140 GB across gate runs.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
