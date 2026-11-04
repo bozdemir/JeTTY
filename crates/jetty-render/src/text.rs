@@ -3701,7 +3701,11 @@ mod tests {
         if faces().any(|f| f.families.iter().any(|(n, _)| n == FONT_FAMILY_DEFAULT)) {
             return Some(FONT_FAMILY_DEFAULT.to_string());
         }
-        faces().find(|f| f.monospaced).and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+        // A monospace face that draws letters: a fixed-pitch symbol font found
+        // first (directory order varies per machine) drew even `a` as .notdef.
+        faces()
+            .find(|f| f.monospaced && draws_text(fs.db(), f.id))
+            .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
     }
 
     /// Each glyph's x after shaping `text` exactly like a grid row
