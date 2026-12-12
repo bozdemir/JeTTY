@@ -141,8 +141,7 @@ pub fn build_welcome_overlay(
     let mut quads: Vec<Rect> = Vec::new();
 
     // 16 ANSI color swatches — a small row of filled squares showing the theme palette.
-    for i in 0..16usize {
-        let color = theme.palette[i];
+    for (i, color) in theme.palette.iter().take(16).enumerate() {
         let x = left_inset + i as f32 * (swatch + swatch_pad);
         quads.push(Rect {
             x,
