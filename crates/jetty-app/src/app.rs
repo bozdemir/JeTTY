@@ -1456,6 +1456,10 @@ pub struct App {
     /// Where a finished mouse selection is copied (mirrors
     /// `Config.copy_on_select`; live on reload, written back by `persist`).
     copy_on_select: clipboard::CopyOnSelect,
+    /// A plain click on the command line the shell is editing moves its
+    /// cursor there (mirrors `Config.click_to_move_cursor`; live on reload,
+    /// written back by `persist`).
+    click_to_move_cursor: bool,
     /// The kitty keyboard protocol in every tab (mirrors `Config.kitty_keyboard`;
     /// applied at spawn and live to every tab on reload).
     kitty_keyboard: bool,
@@ -2483,6 +2487,7 @@ impl App {
             hot_reload: true,
             macos_option_as_alt: input::OptionAsAlt::default(),
             copy_on_select: clipboard::CopyOnSelect::default(),
+            click_to_move_cursor: true,
             kitty_keyboard: true,
             builtin_glyphs: true,
             color_emoji: true,
@@ -2750,6 +2755,7 @@ impl App {
         app.hot_reload = cfg.hot_reload;
         app.macos_option_as_alt = cfg.macos_option_as_alt;
         app.copy_on_select = cfg.copy_on_select;
+        app.click_to_move_cursor = cfg.click_to_move_cursor;
         app.kitty_keyboard = cfg.kitty_keyboard;
         app.builtin_glyphs = cfg.builtin_glyphs;
         app.color_emoji = cfg.color_emoji;
@@ -3033,6 +3039,7 @@ impl App {
             hot_reload: self.hot_reload,
             macos_option_as_alt: self.macos_option_as_alt,
             copy_on_select: self.copy_on_select,
+            click_to_move_cursor: self.click_to_move_cursor,
             kitty_keyboard: self.kitty_keyboard,
             builtin_glyphs: self.builtin_glyphs,
             color_emoji: self.color_emoji,
@@ -3814,6 +3821,7 @@ impl App {
         self.macos_option_as_alt = cfg.macos_option_as_alt;
         self.apply_option_as_alt_everywhere();
         self.copy_on_select = cfg.copy_on_select;
+        self.click_to_move_cursor = cfg.click_to_move_cursor;
         // Kitty keyboard protocol — live in every tab (a change resets the flag
         // stacks programs pushed, as alacritty does on any toggle).
         if cfg.kitty_keyboard != self.kitty_keyboard {
@@ -12700,6 +12708,13 @@ impl App {
                             dw.request_paint();
                             return;
                         }
+                        crate::gridmouse::Release::MoveCursor(keys) => {
+                            if self.click_to_move_cursor {
+                                write_key_to_pty(&mut dw.tab, &keys, None, true);
+                            }
+                            dw.request_paint();
+                            return;
+                        }
                         crate::gridmouse::Release::Program { dragged } => {
                             let id = dw.window.id();
                             if dragged
@@ -16457,6 +16472,14 @@ impl ApplicationHandler<AppEvent> for App {
                         self.request_main_paint();
                     }
                     Some(crate::gridmouse::Release::Cleared) => self.request_main_paint(),
+                    // A click on the command line being edited moves the
+                    // shell's cursor there — typed, as the keys would be.
+                    Some(crate::gridmouse::Release::MoveCursor(keys)) => {
+                        if self.click_to_move_cursor {
+                            write_key_to_pty(self.active_tab_mut(), &keys, None, true);
+                        }
+                        self.request_main_paint();
+                    }
                     Some(crate::gridmouse::Release::Program { dragged: true }) => {
                         // Tagged with the MAIN window's id: only this window draws
                         // the pill (F4).

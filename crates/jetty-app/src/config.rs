@@ -343,6 +343,14 @@ pub struct Config {
     /// primary selection: there `"primary"` means the clipboard.
     #[serde(default)]
     pub copy_on_select: crate::clipboard::CopyOnSelect,
+    /// A plain left click on the command line the shell is editing moves its
+    /// cursor there (needs shell integration: the prompt's OSC 133 marks). A
+    /// shell that asks for clicks (`click_events`, fish 4) gets the click;
+    /// any other gets the Left / Right arrow presses to it. A drag still
+    /// selects, a double click still selects a word. Default `true`;
+    /// hot-reloadable.
+    #[serde(default = "default_click_to_move_cursor")]
+    pub click_to_move_cursor: bool,
     /// The kitty keyboard protocol: a program that asks for it (`CSI > u`) gets
     /// unambiguous key reports (Ctrl+I ≠ Tab, key releases, …). Default `true`;
     /// `false` turns it off in every tab, so programs see a terminal without it
@@ -468,6 +476,9 @@ fn default_hot_reload() -> bool {
     true
 }
 fn default_kitty_keyboard() -> bool {
+    true
+}
+fn default_click_to_move_cursor() -> bool {
     true
 }
 
@@ -1297,6 +1308,7 @@ impl Default for Config {
             hot_reload: default_hot_reload(),
             macos_option_as_alt: crate::input::OptionAsAlt::default(),
             copy_on_select: crate::clipboard::CopyOnSelect::default(),
+            click_to_move_cursor: default_click_to_move_cursor(),
             kitty_keyboard: default_kitty_keyboard(),
             keys: KeyBindings::default(),
         }
@@ -2559,6 +2571,9 @@ mod tests {
         assert!(c.kitty_keyboard, "the kitty keyboard protocol is on by default");
         let off: Config = toml::from_str("kitty_keyboard = false").unwrap();
         assert!(!off.kitty_keyboard);
+        assert!(c.click_to_move_cursor, "a click on the command line moves the cursor by default");
+        let off: Config = toml::from_str("click_to_move_cursor = false").unwrap();
+        assert!(!off.click_to_move_cursor);
     }
 
     #[test]
@@ -2780,6 +2795,7 @@ mod tests {
             hot_reload: false,
             macos_option_as_alt: crate::input::OptionAsAlt::Left,
             copy_on_select: crate::clipboard::CopyOnSelect::Both,
+            click_to_move_cursor: false,
             kitty_keyboard: false,
             keys: KeyBindings::default(),
         };
@@ -2850,6 +2866,7 @@ mod tests {
             hot_reload: true,
             macos_option_as_alt: crate::input::OptionAsAlt::None,
             copy_on_select: crate::clipboard::CopyOnSelect::Primary,
+            click_to_move_cursor: true,
             kitty_keyboard: true,
             keys: KeyBindings::default(),
         };

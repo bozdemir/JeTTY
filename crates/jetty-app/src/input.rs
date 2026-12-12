@@ -1104,6 +1104,29 @@ pub fn arrow_scroll_bytes(up: bool, app_cursor: bool) -> Vec<u8> {
     vec![0x1b, prefix, final_byte]
 }
 
+/// One unmodified Right (`right`) or Left arrow keystroke as the keyboard
+/// sends it under `modes` — DECCKM, or the kitty protocol with its release
+/// when the program asked for event types: what a click on the shell's
+/// command line types to move its cursor.
+pub fn arrow_key_bytes(right: bool, modes: &KeyModes) -> Vec<u8> {
+    let (code, key) = if right {
+        (KeyCode::ArrowRight, Key::Named(NamedKey::ArrowRight))
+    } else {
+        (KeyCode::ArrowLeft, Key::Named(NamedKey::ArrowLeft))
+    };
+    if !kitty_active(modes) {
+        return cursor_key_bytes(&key, modes.app_cursor).unwrap_or_default();
+    }
+    let press = KeyInput::press(PhysicalKey::Code(code), &key, KeyMods::default());
+    let opts = KeyOptions::default();
+    let mut out = encode_kitty_key(&press, modes, &opts).unwrap_or_default();
+    if modes.kitty_flags & KITTY_REPORT_EVENT_TYPES != 0 {
+        let release = KeyInput { kind: KeyEventKind::Release, ..press };
+        out.extend(encode_kitty_key(&release, modes, &opts).unwrap_or_default());
+    }
+    out
+}
+
 /// Translate a winit logical key into the byte sequence a terminal expects.
 /// This is the single source of truth — both `app.rs` and tests use it.
 ///
@@ -4453,5 +4476,21 @@ mod tests {
         c.reset();
         assert_eq!(c.press(B::Left, ms(1350), 30.0, 10.0), 1);
         assert_eq!(c.press(B::Left, ms(1360), 30.0, 10.0), 2);
+    }
+
+    #[test]
+    fn click_to_move_arrows_are_typed_as_the_keyboard_would_type_them() {
+        let modes = |app_cursor, kitty_flags| KeyModes { app_cursor, kitty_flags, ..KeyModes::default() };
+        assert_eq!(arrow_key_bytes(false, &modes(false, 0)), b"\x1b[D");
+        assert_eq!(arrow_key_bytes(true, &modes(false, 0)), b"\x1b[C");
+        // DECCKM.
+        assert_eq!(arrow_key_bytes(false, &modes(true, 0)), b"\x1bOD");
+        assert_eq!(arrow_key_bytes(true, &modes(true, 0)), b"\x1bOC");
+        // The kitty protocol: the press as kitty encodes it, and the release
+        // too once the program asked for event types — never a key left held.
+        assert_eq!(arrow_key_bytes(false, &modes(true, KITTY_DISAMBIGUATE)), b"\x1b[D");
+        let events = KITTY_DISAMBIGUATE | KITTY_REPORT_EVENT_TYPES;
+        assert_eq!(arrow_key_bytes(true, &modes(false, events)), b"\x1b[C\x1b[1;1:3C");
+        assert_eq!(arrow_key_bytes(false, &modes(false, KITTY_REPORT_ALL_KEYS)), b"\x1b[D");
     }
 }

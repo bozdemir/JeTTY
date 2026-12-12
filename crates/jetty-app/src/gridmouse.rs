@@ -15,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use jetty_core::Terminal;
+use jetty_core::{PromptClick, Terminal};
 use winit::event::{MouseButton, MouseScrollDelta};
 use winit::keyboard::ModifiersState;
 
@@ -186,6 +186,10 @@ pub(crate) struct GridMouse {
     /// The cell of the last report: motion is reported once per cell change.
     last_cell: Option<(usize, usize)>,
     clicks: ClickTracker,
+    /// The left press selecting now was a plain single click — no modifier,
+    /// no program tracking the mouse: one that ends where it began moves the
+    /// shell's cursor there ([`release`]).
+    prompt_click: bool,
     autoscroll: Option<AutoScroll>,
     /// Wheel travel toward the next report to a tracking program, in NOTCHES
     /// (vertical, horizontal): one report per whole notch, however finely the
@@ -371,6 +375,7 @@ fn start_selection(g: &mut Grid, now: Instant) {
     let (x, y) = g.pointer_f32();
     let s = if g.geom.scale > 0.0 { g.geom.scale } else { 1.0 };
     let count = g.mouse.clicks.press(MouseButton::Left, now, x / s, y / s);
+    g.mouse.prompt_click = count == 1 && g.mods.is_empty() && tracking(g.term) == MouseTracking::Off;
     let (line, col, left_half) = g.select_cell();
     g.term.selection_clear();
     match count {
@@ -391,6 +396,11 @@ pub(crate) enum Release {
     /// A selection drag ended empty (a plain click): the highlight is cleared —
     /// repaint.
     Cleared,
+    /// As [`Release::Cleared`], and the click was on the command line the shell
+    /// is editing: these keystrokes — arrows, or the click report the shell
+    /// asked for — move its cursor there ([`prompt_click_bytes`]). The caller
+    /// writes them as typed, under `click_to_move_cursor`.
+    MoveCursor(Vec<u8>),
     /// The release of a press that went to the program (reported if its
     /// tracking mode still wants it). `dragged`: a left press moved before
     /// release — the user was probably trying to select (teach Shift+drag).
@@ -405,11 +415,15 @@ pub(crate) fn release(g: &mut Grid, button: MouseButton) -> Release {
     if btn == MouseBtn::Left && *g.selecting {
         *g.selecting = false;
         g.mouse.autoscroll = None;
+        let click = std::mem::take(&mut g.mouse.prompt_click) && g.mods.is_empty();
         return match g.term.selection_text() {
             Some(t) if !t.is_empty() => Release::Copy(t),
             _ => {
                 g.term.selection_clear();
-                Release::Cleared
+                match click.then(|| prompt_click_bytes(g)).flatten() {
+                    Some(bytes) => Release::MoveCursor(bytes),
+                    None => Release::Cleared,
+                }
             }
         };
     }
@@ -427,6 +441,29 @@ pub(crate) fn release(g: &mut Grid, button: MouseButton) -> Release {
         g.report(Some(btn), MouseAct::Release);
     }
     Release::Program { dragged }
+}
+
+/// What moves the shell's cursor to the cell under the pointer, when that is
+/// on the command line the shell is editing ([`Terminal::prompt_click`]): the
+/// left press the shell asked for (`click_events`, SGR as kitty sends it), or
+/// arrow keystrokes as the keyboard would send them in the tab's modes.
+fn prompt_click_bytes(g: &Grid) -> Option<Vec<u8>> {
+    if tracking(g.term) != MouseTracking::Off {
+        return None;
+    }
+    let (line, col, _) = g.select_cell();
+    Some(match g.term.prompt_click(line, col)? {
+        PromptClick::Report { col, row } => input::encode_sgr_mouse(input::MouseEvent::LeftPress, col, row),
+        PromptClick::Arrows { right, count } => {
+            let modes = input::KeyModes {
+                app_cursor: g.term.app_cursor_keys(),
+                app_keypad: false,
+                alt_screen: g.term.alt_screen(),
+                kitty_flags: g.term.kitty_keyboard_flags(),
+            };
+            input::arrow_key_bytes(right, &modes).repeat(count)
+        }
+    })
 }
 
 /// The window's gestures end where their releases can't follow (focus lost,
@@ -865,6 +902,58 @@ mod tests {
         assert_eq!(click(&mut w, t + Duration::from_millis(300)), Release::Copy("ab cde fg\n".into()));
         // Too slow: a new single click.
         assert_eq!(click(&mut w, t + Duration::from_secs(2)), Release::Cleared);
+    }
+
+    /// `$ ` with shell integration's B, then `ls -l` typed: the cursor after
+    /// it, on column 7.
+    const TYPED: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07ls -l";
+
+    /// A press and release at (col, row) with `mods`, `at`.
+    fn click_at(w: &mut Win, col: f32, row: f32, mods: ModifiersState, at: Instant) -> (Release, String) {
+        w.at(col, row, mods, |g| press(g, MouseButton::Left, false, at));
+        w.at(col, row, mods, |g| release(g, MouseButton::Left))
+    }
+
+    #[test]
+    fn a_plain_click_on_the_command_line_types_the_arrows_to_it() {
+        let mut w = Win::new(TYPED);
+        let left4 = Release::MoveCursor(b"\x1b[D".repeat(4));
+        assert_eq!(click_at(&mut w, 3.0, 0.0, NONE, t0()), (left4, String::new()), "onto the `s`, written as typed");
+        assert!(!w.selecting && !w.term.has_selection());
+        // DECCKM (oh-my-zsh turns it on while zle reads): the arrows follow.
+        w.term.feed(b"\x1b[?1h");
+        let left1 = Release::MoveCursor(b"\x1bOD".to_vec());
+        assert_eq!(click_at(&mut w, 6.0, 0.0, NONE, t0() + Duration::from_secs(1)).0, left1);
+        // Off the command line, a click is the plain click it always was.
+        assert_eq!(click_at(&mut w, 1.0, 2.0, NONE, t0() + Duration::from_secs(2)).0, Release::Cleared);
+        // A shell that asked for click events gets the click, SGR as kitty sends it.
+        let mut w = Win::new(b"\x1b]133;A;click_events=1\x07$ ls");
+        let report = Release::MoveCursor(b"\x1b[<0;6;2M".to_vec());
+        assert_eq!(click_at(&mut w, 5.0, 1.0, NONE, t0()).0, report);
+    }
+
+    #[test]
+    fn a_drag_a_double_click_or_a_modifier_on_the_command_line_moves_nothing() {
+        // A drag selects.
+        let mut w = Win::new(TYPED);
+        w.at(2.0, 0.0, NONE, |g| press(g, MouseButton::Left, false, t0()));
+        w.at(3.6, 0.0, NONE, |g| motion(g, t0()));
+        assert_eq!(w.at(3.6, 0.0, NONE, |g| release(g, MouseButton::Left)).0, Release::Copy("ls".into()));
+        // A double click: the first click moves the cursor, the second selects.
+        let mut w = Win::new(TYPED);
+        let t = Instant::now();
+        assert!(matches!(click_at(&mut w, 3.0, 0.0, NONE, t).0, Release::MoveCursor(_)));
+        let second = click_at(&mut w, 3.0, 0.0, NONE, t + Duration::from_millis(150));
+        assert_eq!(second, (Release::Copy("ls".into()), String::new()));
+        // Shift, Ctrl (a link click) or Alt held: no.
+        for mods in [ModifiersState::SHIFT, ModifiersState::CONTROL, ModifiersState::ALT] {
+            let mut w = Win::new(TYPED);
+            assert_eq!(click_at(&mut w, 3.0, 0.0, mods, t0()).0, Release::Cleared, "{mods:?}");
+        }
+        // A program tracking the mouse at the prompt gets the click.
+        let mut w = Win::new(&[TYPED, SGR_CLICKS].concat());
+        let (r, bytes) = click_at(&mut w, 3.0, 0.0, NONE, t0());
+        assert_eq!((r, bytes.as_str()), (Release::Program { dragged: false }, "\x1b[<0;4;1m"));
     }
 
     #[test]
