@@ -176,14 +176,25 @@ pub fn clamp_pos(
 }
 
 /// Items of the MAIN window's tab context menu (right-click on a tab).
-/// "Detach" is present only while detaching is allowed (≥ 2 tabs).
-pub fn tab_menu_items(can_detach: bool) -> Vec<&'static str> {
-    if can_detach {
-        vec!["Detach", "Rename", TAB_MENU_COLOR, "Close Tab"]
-    } else {
-        vec!["Rename", TAB_MENU_COLOR, "Close Tab"]
-    }
+/// "Detach" is present only while detaching is allowed (≥ 2 tabs); the watch
+/// rows offer to turn off a watch that is armed on the tab (`activity` /
+/// `silence`).
+pub fn tab_menu_items(can_detach: bool, activity: bool, silence: bool) -> Vec<&'static str> {
+    let mut items = if can_detach { vec!["Detach", "Rename"] } else { vec!["Rename"] };
+    items.push(TAB_MENU_COLOR);
+    items.push(if activity { TAB_MENU_ACTIVITY_OFF } else { TAB_MENU_ACTIVITY });
+    items.push(if silence { TAB_MENU_SILENCE_OFF } else { TAB_MENU_SILENCE });
+    items.push("Close Tab");
+    items
 }
+
+/// The tab menu's watch rows: arm the one-shot "Notify on Activity" (the
+/// tab's next output) / "Notify on Silence" (`silence_seconds` without
+/// output), or turn an armed one off.
+pub const TAB_MENU_ACTIVITY: &str = "Notify on Activity";
+pub const TAB_MENU_ACTIVITY_OFF: &str = "Cancel Notify on Activity";
+pub const TAB_MENU_SILENCE: &str = "Notify on Silence";
+pub const TAB_MENU_SILENCE_OFF: &str = "Cancel Notify on Silence";
 
 /// The tab menu row that opens the per-tab color list in place.
 pub const TAB_MENU_COLOR: &str = "Color ▸";
@@ -289,6 +300,8 @@ pub fn menu_action(label: &str) -> Option<crate::keymap::BindableAction> {
         "Run in New Tab" => A::RunSelection,
         "Select All" => A::SelectAll,
         "Close Tab" => A::CloseTab,
+        TAB_MENU_ACTIVITY | TAB_MENU_ACTIVITY_OFF => A::NotifyOnActivity,
+        TAB_MENU_SILENCE | TAB_MENU_SILENCE_OFF => A::NotifyOnSilence,
         _ => return None,
     })
 }
@@ -1103,8 +1116,32 @@ mod tests {
 
     #[test]
     fn tab_menu_hides_detach_at_one_tab() {
-        assert_eq!(tab_menu_items(can_detach(2)), vec!["Detach", "Rename", "Color ▸", "Close Tab"]);
-        assert_eq!(tab_menu_items(can_detach(1)), vec!["Rename", "Color ▸", "Close Tab"]);
+        assert_eq!(
+            tab_menu_items(can_detach(2), false, false),
+            vec!["Detach", "Rename", "Color ▸", "Notify on Activity", "Notify on Silence", "Close Tab"]
+        );
+        assert_eq!(
+            tab_menu_items(can_detach(1), false, false),
+            vec!["Rename", "Color ▸", "Notify on Activity", "Notify on Silence", "Close Tab"]
+        );
+    }
+
+    #[test]
+    fn the_tab_menu_turns_an_armed_watch_off() {
+        let items = tab_menu_items(true, true, false);
+        assert!(items.contains(&TAB_MENU_ACTIVITY_OFF) && items.contains(&TAB_MENU_SILENCE));
+        let items = tab_menu_items(true, false, true);
+        assert!(items.contains(&TAB_MENU_ACTIVITY) && items.contains(&TAB_MENU_SILENCE_OFF));
+        // Either label of a row shows the same `[keys]` chord.
+        use crate::keymap::BindableAction as A;
+        for (l, a) in [
+            (TAB_MENU_ACTIVITY, A::NotifyOnActivity),
+            (TAB_MENU_ACTIVITY_OFF, A::NotifyOnActivity),
+            (TAB_MENU_SILENCE, A::NotifyOnSilence),
+            (TAB_MENU_SILENCE_OFF, A::NotifyOnSilence),
+        ] {
+            assert_eq!(menu_action(l), Some(a), "{l}");
+        }
     }
 
     #[test]
@@ -1115,7 +1152,7 @@ mod tests {
         assert_eq!(tab_color_from_label("Red"), Some(Some(1)));
         assert_eq!(tab_color_from_label("Cyan"), Some(Some(6)));
         // The main menu's own rows are not colors (no accidental match).
-        for l in tab_menu_items(true) {
+        for l in tab_menu_items(true, true, true).into_iter().chain(tab_menu_items(true, false, false)) {
             assert_eq!(tab_color_from_label(l), None, "{l}");
         }
         // No color row carries a shortcut hint (the swatch takes that column).
@@ -1129,11 +1166,11 @@ mod tests {
         // Left goes back only from the color list.
         assert!(is_tab_color_list(&tab_color_menu_items()));
         for can in [true, false] {
-            assert!(!is_tab_color_list(&tab_menu_items(can)));
+            assert!(!is_tab_color_list(&tab_menu_items(can, false, false)));
         }
         assert!(!is_tab_color_list(&[]));
         // The tab menu's submenu row is in both of its variants.
-        assert!(tab_menu_items(false).contains(&TAB_MENU_COLOR));
+        assert!(tab_menu_items(false, false, false).contains(&TAB_MENU_COLOR));
     }
 
     #[test]
@@ -1154,7 +1191,7 @@ mod tests {
         let green = theme.palette[2];
         assert!(sw.iter().any(|q| q.color == [green[0], green[1], green[2], 255]));
         // The main menu's rows get no swatches.
-        assert!(tab_color_swatches(&rects[..4], &tab_menu_items(true), &theme, None, cm).is_empty());
+        assert!(tab_color_swatches(&rects[..4], &tab_menu_items(true, false, false), &theme, None, cm).is_empty());
     }
 
     #[test]

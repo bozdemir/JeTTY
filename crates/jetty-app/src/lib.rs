@@ -103,7 +103,7 @@ pub fn welcome_summon(key: Option<&str>) -> String {
 
 /// The tab context menu's rows (for `jetty-shot`'s JETTY_SHOT_TAB_MENU).
 pub fn shot_tab_menu_items(can_detach: bool) -> Vec<&'static str> {
-    detached::tab_menu_items(can_detach)
+    detached::tab_menu_items(can_detach, false, false)
 }
 
 /// The tab menu's "Color ▸" list rows (for `jetty-shot`).

@@ -112,6 +112,10 @@ pub enum PaletteCmd {
     ApplyLook(usize),
     /// Change the `[backdrop]` look (see [`backdrop_entries`]).
     SetBackdrop(BackdropPick),
+    /// Arm / cancel the window's tab's one-shot "Notify on Activity" /
+    /// "Notify on Silence" (see [`watch_entries`]).
+    NotifyOnActivity,
+    NotifyOnSilence,
 }
 
 /// The chrome entries: tab style / close buttons / window border pickers, the
@@ -223,6 +227,35 @@ pub fn backdrop_entries(images: &[String]) -> Vec<PaletteEntry> {
     v
 }
 
+/// The palette's two tab-watch rows for the window's tab: "Notify on
+/// activity" (its next output) and "Notify on silence" after `silence_secs`
+/// (`silence_seconds`) of no output — or, for one that is armed, the row that
+/// turns it off. Appended to the registry by the app.
+pub fn watch_entries(silence_secs: u64, activity_on: bool, silence_on: bool) -> Vec<PaletteEntry> {
+    let activity = if activity_on {
+        "Stop notifying on activity in this tab".to_string()
+    } else {
+        "Notify on activity in this tab".to_string()
+    };
+    let silence = if silence_on {
+        "Stop notifying on silence in this tab".to_string()
+    } else {
+        format!("Notify on silence in this tab ({})", crate::notify::fmt_duration(std::time::Duration::from_secs(silence_secs)))
+    };
+    vec![
+        PaletteEntry {
+            title: activity,
+            keywords: "watch monitor alert output print next background notification",
+            cmd: PaletteCmd::NotifyOnActivity,
+        },
+        PaletteEntry {
+            title: silence,
+            keywords: "watch monitor alert quiet idle stalled done finished notification",
+            cmd: PaletteCmd::NotifyOnSilence,
+        },
+    ]
+}
+
 /// One registry row: the human-facing `title` (fuzzy-matched + highlighted),
 /// extra `keywords` matched separately (never highlighted), and the action tag.
 pub struct PaletteEntry {
@@ -263,6 +296,8 @@ pub fn cmd_action(cmd: &PaletteCmd) -> Option<crate::keymap::BindableAction> {
         C::Quit => A::Quit,
         C::NextTheme => A::NextTheme,
         C::PrevTheme => A::PrevTheme,
+        C::NotifyOnActivity => A::NotifyOnActivity,
+        C::NotifyOnSilence => A::NotifyOnSilence,
         _ => return None,
     })
 }
@@ -840,6 +875,30 @@ mod tests {
                 assert!(crate::keymap::BindableAction::ALL.contains(&a), "{:?}", e.cmd);
             }
         }
+    }
+
+    #[test]
+    fn the_watch_rows_offer_the_default_and_turn_an_armed_watch_off() {
+        let titles = |a, s| watch_entries(30, a, s).into_iter().map(|e| e.title).collect::<Vec<_>>();
+        assert_eq!(titles(false, false), ["Notify on activity in this tab", "Notify on silence in this tab (30s)"]);
+        assert_eq!(
+            titles(true, true),
+            ["Stop notifying on activity in this tab", "Stop notifying on silence in this tab"]
+        );
+        assert_eq!(watch_entries(90, false, false)[1].title, "Notify on silence in this tab (1m 30s)");
+        // Found by their words, and next to the rest of the registry.
+        let mut r = reg();
+        r.extend(watch_entries(30, false, false));
+        assert_eq!(filter(&r, "notify on activity")[0].cmd, PaletteCmd::NotifyOnActivity);
+        assert_eq!(filter(&r, "silence")[0].cmd, PaletteCmd::NotifyOnSilence);
+        assert!(filter(&r, "idle").iter().any(|h| h.cmd == PaletteCmd::NotifyOnSilence), "by a keyword");
+        // A `[keys]` chord shows on the row.
+        let km = crate::keymap::KeyMap::compile(&crate::config::KeyBindings {
+            notify_on_silence: Some(crate::config::ChordSpec::One("Ctrl+Alt+S".into())),
+            ..Default::default()
+        });
+        assert!(!row_hint(&chord_hints(&km), &PaletteCmd::NotifyOnSilence).is_empty());
+        assert!(row_hint(&chord_hints(&km), &PaletteCmd::NotifyOnActivity).is_empty());
     }
 
     #[test]

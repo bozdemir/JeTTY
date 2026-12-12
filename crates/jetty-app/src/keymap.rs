@@ -248,10 +248,15 @@ pub enum BindableAction {
     /// for the command under the pointer. Appended LAST, like every new action.
     CopyLastOutput,
     SelectLastOutput,
+    /// Arm / cancel the window's tab's one-shot "Notify on Activity" /
+    /// "Notify on Silence". NO default chord: the tab menu and the palette
+    /// have both. Appended LAST, like every new action.
+    NotifyOnActivity,
+    NotifyOnSilence,
 }
 
 impl BindableAction {
-    pub const ALL: [BindableAction; 39] = [
+    pub const ALL: [BindableAction; 41] = [
         BindableAction::ToggleSettings,
         BindableAction::OpenPalette,
         BindableAction::NewTab,
@@ -291,6 +296,8 @@ impl BindableAction {
         BindableAction::ContextMenu,
         BindableAction::CopyLastOutput,
         BindableAction::SelectLastOutput,
+        BindableAction::NotifyOnActivity,
+        BindableAction::NotifyOnSilence,
     ];
 
     /// Stable name for warnings / debugging.
@@ -336,6 +343,8 @@ impl BindableAction {
             ContextMenu => "context_menu",
             CopyLastOutput => "copy_last_output",
             SelectLastOutput => "select_last_output",
+            NotifyOnActivity => "notify_on_activity",
+            NotifyOnSilence => "notify_on_silence",
         }
     }
 
@@ -382,6 +391,8 @@ impl BindableAction {
             ContextMenu => KeyAction::ContextMenu,
             CopyLastOutput => KeyAction::CopyLastOutput,
             SelectLastOutput => KeyAction::SelectLastOutput,
+            NotifyOnActivity => KeyAction::NotifyOnActivity,
+            NotifyOnSilence => KeyAction::NotifyOnSilence,
         }
     }
 
@@ -428,6 +439,8 @@ impl BindableAction {
             ContextMenu => &b.context_menu,
             CopyLastOutput => &b.copy_last_output,
             SelectLastOutput => &b.select_last_output,
+            NotifyOnActivity => &b.notify_on_activity,
+            NotifyOnSilence => &b.notify_on_silence,
         }
     }
 
@@ -601,6 +614,9 @@ impl BindableAction {
             // chord is Shift-insensitive (Cmd+Shift+A is Select All). The
             // palette and the right-click menu have them; `[keys]` binds them.
             CopyLastOutput | SelectLastOutput => Vec::new(),
+            // The same: no chord is free on every layout and protocol. The
+            // tab menu and the palette arm them; `[keys]` binds them.
+            NotifyOnActivity | NotifyOnSilence => Vec::new(),
         }
     }
 }
@@ -1972,16 +1988,18 @@ mod tests {
         // … CopyMode, RunSelection, ToggleFullscreen, then the v0.26 scroll
         // actions, theme cycling, the context-menu key and the command output.
         let all = BindableAction::ALL;
-        assert_eq!(all[all.len() - 1], BindableAction::SelectLastOutput);
-        assert_eq!(all[all.len() - 2], BindableAction::CopyLastOutput);
-        assert_eq!(all[all.len() - 3], BindableAction::ContextMenu);
-        assert_eq!(all[all.len() - 4], BindableAction::PrevTheme);
-        assert_eq!(all[all.len() - 5], BindableAction::NextTheme);
-        assert_eq!(all[all.len() - 6], BindableAction::ScrollPageDown);
-        assert_eq!(all[all.len() - 7], BindableAction::ScrollPageUp);
-        assert_eq!(all[all.len() - 8], BindableAction::ToggleFullscreen);
-        assert_eq!(all[all.len() - 9], BindableAction::RunSelection);
-        assert_eq!(all[all.len() - 10], BindableAction::CopyMode);
+        assert_eq!(all[all.len() - 1], BindableAction::NotifyOnSilence);
+        assert_eq!(all[all.len() - 2], BindableAction::NotifyOnActivity);
+        assert_eq!(all[all.len() - 3], BindableAction::SelectLastOutput);
+        assert_eq!(all[all.len() - 4], BindableAction::CopyLastOutput);
+        assert_eq!(all[all.len() - 5], BindableAction::ContextMenu);
+        assert_eq!(all[all.len() - 6], BindableAction::PrevTheme);
+        assert_eq!(all[all.len() - 7], BindableAction::NextTheme);
+        assert_eq!(all[all.len() - 8], BindableAction::ScrollPageDown);
+        assert_eq!(all[all.len() - 9], BindableAction::ScrollPageUp);
+        assert_eq!(all[all.len() - 10], BindableAction::ToggleFullscreen);
+        assert_eq!(all[all.len() - 11], BindableAction::RunSelection);
+        assert_eq!(all[all.len() - 12], BindableAction::CopyMode);
     }
 
     #[test]
@@ -2020,6 +2038,23 @@ mod tests {
         assert_eq!(y(true, false, true), Some(KeyAction::SelectLastOutput));
         // Each runs once per press: a held chord copies once.
         assert!(!KeyAction::CopyLastOutput.repeats() && !KeyAction::SelectLastOutput.repeats());
+    }
+
+    #[test]
+    fn tab_watches_have_no_default_chord_and_bind_from_keys() {
+        let km = KeyMap::defaults();
+        assert!(km.pretty_chords(BindableAction::NotifyOnActivity).is_empty());
+        assert!(km.pretty_chords(BindableAction::NotifyOnSilence).is_empty());
+        let km = km_with(|b| {
+            b.notify_on_activity = Some(ChordSpec::One("Ctrl+Alt+A".into()));
+            b.notify_on_silence = Some(ChordSpec::One("Ctrl+Alt+S".into()));
+        });
+        assert!(km.warnings().is_empty(), "{:?}", km.warnings());
+        let key = |code, ch: &str| km.lookup(Mods::new(true, false, true, false), PhysicalKey::Code(code), &Key::Character(ch.into()));
+        assert_eq!(key(KeyCode::KeyA, "a"), Some(KeyAction::NotifyOnActivity));
+        assert_eq!(key(KeyCode::KeyS, "s"), Some(KeyAction::NotifyOnSilence));
+        // A held chord toggles once, not on and off at the repeat rate.
+        assert!(!KeyAction::NotifyOnActivity.repeats() && !KeyAction::NotifyOnSilence.repeats());
     }
 
     // ── fullscreen (F11) ──────────────────────────────────────────────────────
@@ -2253,7 +2288,7 @@ mod tests {
 
     #[test]
     fn bindable_action_all_is_exhaustive() {
-        assert_eq!(BindableAction::ALL.len(), 39);
+        assert_eq!(BindableAction::ALL.len(), 41);
         for a in BindableAction::ALL {
             assert_eq!(
                 BindableAction::ALL.iter().filter(|x| **x == a).count(),

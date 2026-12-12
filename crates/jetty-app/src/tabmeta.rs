@@ -5,6 +5,7 @@
 //! main window and a detached one.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use jetty_core::Progress;
 use jetty_render::{TabActivity, TabDeco};
@@ -181,6 +182,8 @@ pub(crate) struct TabMeta {
     /// The desktop notifications its programs may still show (OSC 9 / 777 /
     /// 99): a burst, then one per interval.
     pub(crate) toasts: crate::notify::ToastBudget,
+    /// "Notify on activity / silence", armed by the user.
+    pub(crate) watch: TabWatch,
 }
 
 impl TabMeta {
@@ -193,7 +196,120 @@ impl TabMeta {
 
     /// What the tab bar draws for this tab beyond its title.
     pub(crate) fn deco(&self) -> TabDeco {
-        TabDeco { activity: self.activity, progress: self.progress, color: self.color, ..TabDeco::default() }
+        TabDeco { activity: self.activity, progress: self.progress, color: self.color, watch: self.watch.armed() }
+    }
+}
+
+/// What a tab's watch saw ([`TabWatch::take_fired`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchFired {
+    /// The tab printed something ("Notify on Activity").
+    Activity,
+    /// The tab printed nothing for this long ("Notify on Silence").
+    Silence(Duration),
+}
+
+/// A tab's one-shot watches: "Notify on Activity" fires on its next output
+/// the user is not looking at (output on screen — a command's echo as it is
+/// typed — leaves it armed), "Notify on Silence" once it has printed nothing
+/// for a while (on screen or not: the quiet span is over). Each fires once
+/// and turns itself off; arming one again turns it off. Lives in
+/// [`TabMeta`], so it travels with the tab between windows.
+///
+/// Costs nothing while off: the drain asks [`Self::armed`] (one test) before
+/// it reports output, and the event loop schedules [`Self::wake_at`] only
+/// while a silence watch is armed — one wake at its deadline, which output
+/// pushes back by one `Instant` store per drain pass, never per byte.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TabWatch {
+    /// Armed: the next output fires.
+    activity: bool,
+    /// Armed: `(how long, when it fires)` — the deadline moves with output.
+    silence: Option<(Duration, Instant)>,
+    /// The activity watch fired in a drain; the event loop reports it.
+    activity_fired: bool,
+}
+
+impl TabWatch {
+    /// Whether either watch is armed (the tab's marker), or a fired one is
+    /// still to be reported.
+    pub(crate) fn armed(&self) -> bool {
+        self.activity || self.silence.is_some() || self.activity_fired
+    }
+
+    pub(crate) fn activity_armed(&self) -> bool {
+        self.activity
+    }
+
+    pub(crate) fn silence_armed(&self) -> bool {
+        self.silence.is_some()
+    }
+
+    /// Arm "Notify on Activity", or turn it off; true = now armed.
+    pub(crate) fn toggle_activity(&mut self) -> bool {
+        self.activity = !self.activity;
+        self.activity
+    }
+
+    /// Arm "Notify on Silence" — `after` of no output from `now` on — or turn
+    /// it off; true = now armed.
+    pub(crate) fn toggle_silence(&mut self, after: Duration, now: Instant) -> bool {
+        self.silence = match self.silence {
+            Some(_) => None,
+            None => Some((after, now + after)),
+        };
+        self.silence.is_some()
+    }
+
+    /// The tab printed something at `now` (a drain fed it bytes): an armed
+    /// activity watch fires, a silence watch starts counting again.
+    pub(crate) fn saw_output(&mut self, now: Instant) {
+        if std::mem::take(&mut self.activity) {
+            self.activity_fired = true;
+        }
+        if let Some((after, at)) = &mut self.silence {
+            *at = now + *after;
+        }
+    }
+
+    /// The watch that fired by `now`, turned off as it is taken — the
+    /// activity one first (output just pushed a silence deadline back, so
+    /// both never fire in one pass). Output the user was `watched` seeing
+    /// leaves the activity watch armed for the next.
+    pub(crate) fn take_fired(&mut self, now: Instant, watched: bool) -> Option<WatchFired> {
+        if std::mem::take(&mut self.activity_fired) {
+            if !watched {
+                return Some(WatchFired::Activity);
+            }
+            self.activity = true;
+        }
+        match self.silence {
+            Some((after, at)) if at <= now => {
+                self.silence = None;
+                Some(WatchFired::Silence(after))
+            }
+            _ => None,
+        }
+    }
+
+    /// When the silence watch fires if the tab stays quiet (the event loop's
+    /// one wake for it); `None` without one.
+    pub(crate) fn wake_at(&self) -> Option<Instant> {
+        self.silence.map(|(_, at)| at)
+    }
+}
+
+/// The pill that confirms a watch toggle: `silence` (else activity) is now
+/// `on` (else off), a silence watch firing after `secs` without output.
+pub(crate) fn watch_notice(silence: bool, on: bool, secs: u64) -> String {
+    match (silence, on) {
+        (false, true) => "Notify on Activity: on — once, at the tab's next output".to_string(),
+        (false, false) => "Notify on Activity: off".to_string(),
+        (true, true) => format!(
+            "Notify on Silence: on — once, after {} without output",
+            crate::notify::fmt_duration(Duration::from_secs(secs))
+        ),
+        (true, false) => "Notify on Silence: off".to_string(),
     }
 }
 
@@ -387,6 +503,7 @@ mod tests {
             smart_title: Some("proj".into()),
             fg_retries: 0,
             toasts: Default::default(),
+            watch: TabWatch { activity: true, ..Default::default() },
         };
         let mut main = vec![TabMeta::default(), tab.clone(), TabMeta::default()];
         let mut detached = crate::detached::take_tab(&mut main, 1).expect("detach");
@@ -401,6 +518,93 @@ mod tests {
         assert_eq!(main[at].osc_title.as_deref(), Some("build"));
         assert_eq!(main[at].deco().color, Some(5));
         assert_eq!(main[at].deco().progress, tab.progress);
+        assert!(main[at].watch.activity_armed() && main[at].deco().watch, "an armed watch rides along");
+    }
+
+    #[test]
+    fn an_activity_watch_fires_once_on_the_next_output() {
+        let t0 = Instant::now();
+        let mut w = TabWatch::default();
+        assert!(!w.armed());
+        assert!(w.toggle_activity());
+        assert!(w.armed() && w.activity_armed());
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(3600), false), None, "no output, no alert");
+        w.saw_output(t0);
+        assert!(!w.activity_armed(), "one-shot: off as soon as it fired");
+        assert!(w.armed(), "…but still owed to the event loop");
+        assert_eq!(w.take_fired(t0, false), Some(WatchFired::Activity));
+        assert!(!w.armed());
+        w.saw_output(t0);
+        assert_eq!(w.take_fired(t0, false), None, "it fired once");
+        // Arming it again and once more turns it off.
+        assert!(w.toggle_activity());
+        assert!(!w.toggle_activity());
+        w.saw_output(t0);
+        assert_eq!(w.take_fired(t0, false), None);
+        assert_eq!(w, TabWatch::default());
+    }
+
+    #[test]
+    fn output_on_screen_leaves_an_activity_watch_armed() {
+        // Armed on the tab in view, then a command typed there: its echo is
+        // seen, so the watch waits for the output after the user looks away.
+        let (t0, s) = (Instant::now(), Duration::from_secs(30));
+        let mut w = TabWatch::default();
+        w.toggle_activity();
+        w.toggle_silence(s, t0);
+        w.saw_output(t0);
+        assert_eq!(w.take_fired(t0, true), None);
+        assert!(w.activity_armed(), "still armed");
+        w.saw_output(t0 + Duration::from_secs(1));
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(1), false), Some(WatchFired::Activity));
+        assert!(!w.activity_armed());
+        // A quiet span ends whether or not the tab is in view.
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(31), true), Some(WatchFired::Silence(s)));
+        assert!(!w.armed());
+    }
+
+    #[test]
+    fn a_silence_watch_fires_once_after_the_quiet_span() {
+        let (t0, s) = (Instant::now(), Duration::from_secs(30));
+        let mut w = TabWatch::default();
+        assert_eq!(w.wake_at(), None, "nothing to wake for");
+        assert!(w.toggle_silence(s, t0));
+        assert_eq!(w.wake_at(), Some(t0 + s));
+        assert_eq!(w.take_fired(t0 + s - Duration::from_millis(1), false), None);
+        // Output pushes the deadline back: the quiet span counts from the last.
+        w.saw_output(t0 + Duration::from_secs(20));
+        assert_eq!(w.wake_at(), Some(t0 + Duration::from_secs(50)));
+        assert_eq!(w.take_fired(t0 + s, false), None, "it printed 10 s ago");
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(50), false), Some(WatchFired::Silence(s)));
+        assert!(!w.armed() && w.wake_at().is_none(), "one-shot: no wake left behind");
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(500), false), None);
+        // Arming it again and once more turns it off.
+        assert!(w.toggle_silence(s, t0));
+        assert!(!w.toggle_silence(s, t0));
+        assert_eq!(w.wake_at(), None);
+    }
+
+    #[test]
+    fn a_watch_toggle_says_what_it_did() {
+        assert_eq!(watch_notice(false, true, 30), "Notify on Activity: on — once, at the tab's next output");
+        assert_eq!(watch_notice(true, true, 30), "Notify on Silence: on — once, after 30s without output");
+        assert_eq!(watch_notice(true, true, 120), "Notify on Silence: on — once, after 2m 0s without output");
+        assert_eq!(watch_notice(false, false, 30), "Notify on Activity: off");
+        assert_eq!(watch_notice(true, false, 30), "Notify on Silence: off");
+    }
+
+    #[test]
+    fn both_watches_fire_independently() {
+        let (t0, s) = (Instant::now(), Duration::from_secs(5));
+        let mut w = TabWatch::default();
+        w.toggle_activity();
+        w.toggle_silence(s, t0);
+        w.saw_output(t0 + Duration::from_secs(1));
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(1), false), Some(WatchFired::Activity));
+        assert!(w.silence_armed() && w.armed(), "the silence watch is still on");
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(5), false), None, "output at 1 s: quiet until 6 s");
+        assert_eq!(w.take_fired(t0 + Duration::from_secs(6), false), Some(WatchFired::Silence(s)));
+        assert!(!w.armed());
     }
 
     #[test]

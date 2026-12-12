@@ -131,7 +131,11 @@ Names of fonts and themes are matched in any letter case, and a theme by its id
 Run & Notify needs shell integration (`jetty --help` prints the line for your
 shell's rc file); without it no command is ever notified about. Programs can
 also ask for a notification themselves — `OSC 9`, `OSC 777 ; notify` and
-kitty's `OSC 99` — with no shell integration.
+kitty's `OSC 99` — with no shell integration. And any tab can be watched: its
+right-click menu (or the palette) has **Notify on Activity** — its next
+output out of sight — and **Notify on Silence** — no output for
+`silence_seconds`; each fires once, the way a finished command does, then
+turns itself off.
 
 | Key | Default | What it does |
 |---|---|---|
@@ -140,6 +144,7 @@ kitty's `OSC 99` — with no shell integration.
 | `notify_only_on_failure` | `false` | Only notify about failed commands. |
 | `auto_summon_on_finish` | `false` | Bring JeTTY back (with the tab that finished) when a command finishes — only while it is hidden, never mid-typing. Follows `notify_min_seconds` and `notify_only_on_failure`; works with `notify_on_command_finish` off too. |
 | `program_notifications` | `true` | Show the notifications programs ask for (`OSC 9`, `OSC 777 ; notify`, kitty's `OSC 99`) when their tab is out of sight, like a finished command's. Each names its tab and is one line (a title of up to 64 characters, a body of up to 256); a tab shows 3 in a row, then 1 every 5 seconds, and the rest are dropped. `false` keeps them off the desktop — the tab still gets its dot. |
+| `silence_seconds` | `30` | How long a tab must print nothing before its **Notify on Silence** fires, `1`–`86400` seconds. Applies to watches armed after the change. |
 
 ## The config file itself
 
@@ -230,10 +235,13 @@ context_menu = ["Menu", "Shift+F10"]       # Shift+F10 too, for keyboards withou
 copy_last_output = "Ctrl+Shift+Y"           # an action with no default chord
 ```
 
-`next_theme`, `prev_theme`, `copy_last_output` and `select_last_output` have no
-default chord: the palette runs them, and the last two — copy or select the
-last command's output, with shell integration — are also the right-click menu's
-**Copy Output** / **Select Output** for the output under the pointer.
+`next_theme`, `prev_theme`, `copy_last_output`, `select_last_output`,
+`notify_on_activity` and `notify_on_silence` have no default chord: the palette
+runs them. `copy_last_output` / `select_last_output` — copy or select the last
+command's output, with shell integration — are also the right-click menu's
+**Copy Output** / **Select Output** for the output under the pointer, and
+`notify_on_activity` / `notify_on_silence` arm (or turn off) the tab menu's
+**Notify on Activity** / **Notify on Silence** for the window's tab.
 
 A chord is modifiers and a key joined by `+` (`Ctrl`, `Shift`, `Alt`, `Super`/`Cmd`).
 Only F-keys, `PageUp` / `PageDown` and `Menu` (the context-menu key) may be bound

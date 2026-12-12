@@ -282,6 +282,11 @@ pub struct Config {
     /// tab's dot.
     #[serde(default = "default_program_notifications")]
     pub program_notifications: bool,
+    /// How long a tab must print nothing before its "Notify on Silence" fires
+    /// (seconds; armed per tab from its menu, the palette or `[keys]`).
+    /// Clamped 1..=86_400 on load.
+    #[serde(default = "default_silence_seconds")]
+    pub silence_seconds: u64,
     // ── SSH-ready & yours (v0.16) ─────────────────────────────────────────────
     /// Allow OSC 52 clipboard PASTE — i.e. let a program in the terminal (including
     /// a remote host over SSH) READ the local system clipboard. Default `false`
@@ -413,6 +418,10 @@ pub struct KeyBindings {
     /// default chord (palette: "Copy last command's output" / "Select …").
     #[serde(default, skip_serializing_if = "Option::is_none")] pub copy_last_output: Option<ChordSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub select_last_output: Option<ChordSpec>,
+    /// Arm / cancel the window's tab's "Notify on Activity" / "Notify on
+    /// Silence". No default chord (tab menu, palette).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub notify_on_activity: Option<ChordSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub notify_on_silence: Option<ChordSpec>,
 }
 
 impl KeyBindings {
@@ -456,6 +465,9 @@ fn default_auto_summon_on_finish() -> bool {
 }
 fn default_program_notifications() -> bool {
     true
+}
+fn default_silence_seconds() -> u64 {
+    30
 }
 
 fn default_theme() -> String {
@@ -1203,6 +1215,7 @@ impl Default for Config {
             notify_only_on_failure: default_notify_only_on_failure(),
             auto_summon_on_finish: default_auto_summon_on_finish(),
             program_notifications: default_program_notifications(),
+            silence_seconds: default_silence_seconds(),
             osc52_allow_paste: default_osc52_allow_paste(),
             run_selection: default_run_selection(),
             hot_reload: default_hot_reload(),
@@ -1516,6 +1529,7 @@ impl Config {
         // Notify minimum duration: keep hand-edited values verbatim within a sane
         // range (≥1s so a 0 can't make every command "long"; ≤1 day ceiling).
         self.notify_min_seconds = self.notify_min_seconds.clamp(1, 86_400);
+        self.silence_seconds = self.silence_seconds.clamp(1, 86_400);
         // Effects floats are sanitized by `EffectsConfig::clamped` (see sanitized()).
     }
 }
@@ -2681,6 +2695,7 @@ mod tests {
             notify_only_on_failure: true,
             auto_summon_on_finish: true,
             program_notifications: false,
+            silence_seconds: 45,
             osc52_allow_paste: true,
             run_selection: false,
             hot_reload: false,
@@ -2747,6 +2762,7 @@ mod tests {
             notify_only_on_failure: false,
             auto_summon_on_finish: false,
             program_notifications: true,
+            silence_seconds: 30,
             osc52_allow_paste: false,
             run_selection: true,
             hot_reload: true,
@@ -2818,6 +2834,7 @@ corner_radius = 8.0
         assert!(!cfg.notify_only_on_failure);
         assert!(!cfg.auto_summon_on_finish, "auto-summon defaults OFF");
         assert!(cfg.program_notifications, "program notifications default ON");
+        assert_eq!(cfg.silence_seconds, 30);
     }
 
     #[test]
@@ -2848,6 +2865,15 @@ corner_radius = 8.0
         let mut c = Config { notify_min_seconds: 45, ..Config::default() };
         c.sanitize_floats();
         assert_eq!(c.notify_min_seconds, 45);
+    }
+
+    #[test]
+    fn silence_seconds_is_clamped() {
+        for (raw, kept) in [(0, 1), (10_000_000, 86_400), (45, 45)] {
+            let mut c = Config { silence_seconds: raw, ..Config::default() };
+            c.sanitize_floats();
+            assert_eq!(c.silence_seconds, kept);
+        }
     }
 
     #[test]

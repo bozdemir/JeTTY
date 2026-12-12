@@ -353,6 +353,20 @@ pub fn program_text(label: &str, title: &str, body: &str) -> (String, String) {
     (summary, body.to_string())
 }
 
+/// A fired tab watch's `(summary, body)`: `JeTTY · <tab> — new output` or
+/// `JeTTY · <tab> — quiet for 30s` ([`toast_source`]). The body says the
+/// watch is off now (each one fires once).
+pub(crate) fn watch_text(label: &str, fired: crate::tabmeta::WatchFired) -> (String, String) {
+    use crate::tabmeta::WatchFired;
+    let source = toast_source(label);
+    match fired {
+        WatchFired::Activity => (format!("{source} — new output"), "Notify on Activity is off now.".to_string()),
+        WatchFired::Silence(d) => {
+            (format!("{source} — quiet for {}", fmt_duration(d)), "Notify on Silence is off now.".to_string())
+        }
+    }
+}
+
 /// Human-readable duration for the notification summary: `5s`, `1m 12s`, `1h 1m`.
 pub fn fmt_duration(d: Duration) -> String {
     let secs = d.as_secs();
@@ -498,6 +512,22 @@ mod tests {
         // Program notifications and Run & Notify bodies take the same path.
         let (_, body) = program_text("Tab 1", "", "Vec<String> & co");
         assert_eq!(server_body(&body, true), "Vec&lt;String&gt; &amp; co");
+    }
+
+    #[test]
+    fn a_watch_toast_names_jetty_its_tab_and_what_it_saw() {
+        use crate::tabmeta::WatchFired;
+        let (summary, body) = watch_text("Tab 2 · cargo", WatchFired::Activity);
+        assert_eq!(summary, "JeTTY · Tab 2 · cargo — new output");
+        assert_eq!(body, "Notify on Activity is off now.");
+        let (summary, body) = watch_text("Tab 3", WatchFired::Silence(Duration::from_secs(90)));
+        assert_eq!(summary, "JeTTY · Tab 3 — quiet for 1m 30s");
+        assert_eq!(body, "Notify on Silence is off now.");
+        // A tab titled like markup goes out as text: the summary is plain text
+        // by spec, and a body only ever holds JeTTY's own words.
+        let (summary, body) = watch_text("<b>x</b> & y", WatchFired::Activity);
+        assert!(summary.starts_with("JeTTY · <b>x</b> & y"));
+        assert_eq!(server_body(&body, true), body, "nothing to escape in it");
     }
 
     #[test]

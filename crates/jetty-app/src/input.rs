@@ -80,6 +80,11 @@ pub enum KeyAction {
     /// default chord: `[keys] copy_last_output` / `select_last_output`).
     CopyLastOutput,
     SelectLastOutput,
+    /// Arm / cancel the window's tab's one-shot "Notify on Activity" / "Notify
+    /// on Silence" (no default chord: `[keys] notify_on_activity` /
+    /// `notify_on_silence`).
+    NotifyOnActivity,
+    NotifyOnSilence,
     /// Raw bytes to write to the PTY.
     Send(Vec<u8>),
     None,

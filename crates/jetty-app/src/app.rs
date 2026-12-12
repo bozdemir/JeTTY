@@ -1568,6 +1568,15 @@ pub struct App {
     /// Show the desktop notifications programs ask for (OSC 9 / 777 / 99).
     /// Mirrors `program_notifications`.
     program_notifications: bool,
+    /// The quiet span "Notify on Silence" arms a tab with. Mirrors
+    /// `silence_seconds`.
+    silence_seconds: u64,
+    /// True while ANY tab (main or detached) may hold an armed or fired
+    /// "Notify on Activity / Silence" (`TabMeta::watch`). The `about_to_wait`
+    /// gate, like `runsel_active`: false (the usual case) costs one bool test
+    /// per loop iteration and nothing else. Set on arm; recomputed by
+    /// `service_tab_watches`.
+    tab_watches: bool,
     /// Handle to the off-UI-thread notification worker. Cheap to clone; a `fire()`
     /// is a non-blocking `try_send` (dropped on a full queue). The worker exits
     /// when this last handle drops with the `App`.
@@ -2462,6 +2471,8 @@ impl App {
             notify_only_on_failure: false,
             auto_summon_on_finish: false,
             program_notifications: true,
+            silence_seconds: 30,
+            tab_watches: false,
             // Long-lived notification worker (idles at recv; the zbus reactor it
             // later starts idles at epoll-wait — no busy loop, ~0% idle preserved).
             notifier: crate::notify::spawn_notifier(),
@@ -2678,6 +2689,7 @@ impl App {
         app.notify_only_on_failure = cfg.notify_only_on_failure;
         app.auto_summon_on_finish = cfg.auto_summon_on_finish;
         app.program_notifications = cfg.program_notifications;
+        app.silence_seconds = cfg.silence_seconds.clamp(1, 86_400);
         app.osc52_allow_paste = cfg.osc52_allow_paste;
         app.run_selection_enabled = cfg.run_selection;
         app.hot_reload = cfg.hot_reload;
@@ -2957,6 +2969,7 @@ impl App {
             notify_only_on_failure: self.notify_only_on_failure,
             auto_summon_on_finish: self.auto_summon_on_finish,
             program_notifications: self.program_notifications,
+            silence_seconds: self.silence_seconds,
             osc52_allow_paste: self.osc52_allow_paste,
             run_selection: self.run_selection_enabled,
             hot_reload: self.hot_reload,
@@ -3717,6 +3730,7 @@ impl App {
         self.notify_only_on_failure = cfg.notify_only_on_failure;
         self.auto_summon_on_finish = cfg.auto_summon_on_finish;
         self.program_notifications = cfg.program_notifications;
+        self.silence_seconds = cfg.silence_seconds.clamp(1, 86_400);
         // OSC 52 paste: apply LIVE to every existing tab (the setter preserves each
         // tab's scrollback), so it is not merely "new tabs only".
         if cfg.osc52_allow_paste != self.osc52_allow_paste {
@@ -5149,6 +5163,44 @@ impl App {
         }
     }
 
+    /// The tab menu's rows for tab `id` (its watch rows follow what is armed).
+    fn tab_menu_labels_for(&self, id: TabId) -> Vec<&'static str> {
+        let watch = self.tabs.iter().find(|t| t.id == id).map(|t| t.meta.watch).unwrap_or_default();
+        crate::detached::tab_menu_items(
+            crate::detached::can_detach(self.tabs.len()),
+            watch.activity_armed(),
+            watch.silence_armed(),
+        )
+    }
+
+    /// Arm — or, armed, turn off — tab `id`'s one-shot "Notify on Activity"
+    /// (`silence` false) or "Notify on Silence" (`silence_seconds` without
+    /// output), a main-window tab or a detached window's; its marker
+    /// repaints and a pill in window `s` says what changed.
+    fn toggle_tab_watch(&mut self, id: TabId, silence: bool, s: Surface) {
+        let (secs, now) = (self.silence_seconds, std::time::Instant::now());
+        let toggle = |w: &mut crate::tabmeta::TabWatch| {
+            if silence {
+                w.toggle_silence(std::time::Duration::from_secs(secs), now)
+            } else {
+                w.toggle_activity()
+            }
+        };
+        let on = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            let on = toggle(&mut tab.meta.watch);
+            self.request_main_paint();
+            on
+        } else if let Some(dw) = self.detached.iter_mut().find(|d| d.tab.id == id) {
+            let on = toggle(&mut dw.tab.meta.watch);
+            dw.request_paint();
+            on
+        } else {
+            return;
+        };
+        self.tab_watches |= on;
+        self.show_notice_pill_in(s, crate::tabmeta::watch_notice(silence, on, secs), 2500);
+    }
+
     /// Dismiss the terminal Copy/Paste context menu AND the tab context menu,
     /// clearing their cached hit rects and hover state. The item rects are
     /// ABSOLUTE positions cached once at open (the menu clamps against the
@@ -5431,6 +5483,12 @@ impl App {
                     self.open_tab_menu(menu_x, menu_y, tab_id, crate::detached::tab_color_menu_items());
                     return;
                 }
+                Some(crate::detached::TAB_MENU_ACTIVITY | crate::detached::TAB_MENU_ACTIVITY_OFF) => {
+                    self.toggle_tab_watch(tab_id, false, Surface::Main);
+                }
+                Some(crate::detached::TAB_MENU_SILENCE | crate::detached::TAB_MENU_SILENCE_OFF) => {
+                    self.toggle_tab_watch(tab_id, true, Surface::Main);
+                }
                 Some(l) => {
                     if let Some(color) = crate::detached::tab_color_from_label(l) {
                         self.set_tab_color(tab_id, color);
@@ -5712,7 +5770,7 @@ impl App {
             Some(MenuStep::Open(i)) if self.tab_menu_labels.get(i) == Some(&crate::detached::TAB_MENU_COLOR) => i,
             Some(MenuStep::Back) if crate::detached::is_tab_color_list(&self.tab_menu_labels) => {
                 let Some((x, y, tab)) = self.tab_menu else { return };
-                let labels = crate::detached::tab_menu_items(crate::detached::can_detach(self.tabs.len()));
+                let labels = self.tab_menu_labels_for(tab);
                 let color_row = labels.iter().position(|&l| l == crate::detached::TAB_MENU_COLOR);
                 self.open_tab_menu(x, y, tab, labels);
                 self.tab_menu_hover = color_row;
@@ -6495,6 +6553,14 @@ impl App {
         // The backdrop rows, with the images in `<config dir>/backgrounds/`.
         let images = crate::backdrop::background_images(&crate::config::Config::dir());
         registry.extend(crate::palette::backdrop_entries(&images));
+        // The window's tab's watch rows (an armed one offers to turn it off).
+        let watch = match s {
+            Surface::Main => self.tabs.get(self.active).map(|t| t.meta.watch),
+            Surface::Detached(p) => self.detached.get(p).map(|d| d.tab.meta.watch),
+        };
+        if let Some(w) = watch {
+            registry.extend(crate::palette::watch_entries(self.silence_seconds, w.activity_armed(), w.silence_armed()));
+        }
         // Each row's live chord, resolved once now (no per-frame keymap work).
         let hints = crate::palette::chord_hints(&self.keymap);
         let Some(ov) = self.ov_of_mut(s) else { return };
@@ -7582,12 +7648,13 @@ impl App {
             }
             // The tab the palette was opened over (a detached window's own tab).
             C::SetTabColor(color) => {
-                let id = match s {
-                    Surface::Main => self.tabs.get(self.active).map(|t| t.id),
-                    Surface::Detached(p) => self.detached.get(p).map(|d| d.tab.id),
-                };
-                if let Some(id) = id {
+                if let Some(id) = self.tab_id_of(s) {
                     self.set_tab_color(id, color);
+                }
+            }
+            C::NotifyOnActivity | C::NotifyOnSilence => {
+                if let Some(id) = self.tab_id_of(s) {
+                    self.toggle_tab_watch(id, cmd == C::NotifyOnSilence, s);
                 }
             }
             C::NextTheme => self.cycle_theme(s, 1),
@@ -8970,6 +9037,12 @@ impl App {
             // sticky (never downgraded by later output); Output only lights a
             // clean tab. Rides the existing event-driven drain — zero idle work.
             let rang = tab.terminal.take_bell();
+            // Notify on Activity / Silence: output reaches the tab's watch —
+            // one test when none is armed. A resize's prompt repaint is not
+            // output (the dot's reflow grace).
+            if tab.meta.watch.armed() && vt_read > read_before && !suppress_output {
+                tab.meta.watch.saw_output(std::time::Instant::now());
+            }
             if i != active {
                 let new = next_activity(tab.meta.activity, had, rang, suppress_output);
                 if new != tab.meta.activity {
@@ -9187,6 +9260,10 @@ impl App {
     fn after_detached_drain(dw: &mut crate::detached::DetachedWindow, had: bool, read: u64) -> (bool, bool) {
         if had {
             dw.ov.note_output();
+        }
+        // Notify on Activity / Silence (the main drain's hook).
+        if read > 0 && dw.tab.meta.watch.armed() {
+            dw.tab.meta.watch.saw_output(std::time::Instant::now());
         }
         let flood = read >= FLOOD_PACE_BYTES;
         if flood {
@@ -9629,6 +9706,68 @@ impl App {
                 dw.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
             }
         }
+    }
+
+    /// Report the tab watches ("Notify on Activity / Silence") that fired by
+    /// `now` — an activity one a drain set off, a silence one whose quiet span
+    /// ran out — and recompute `tab_watches` (self-healing after a watched
+    /// tab closed). Run & Notify's rule: a toast and the taskbar urgency only
+    /// from a tab the user is not looking at (JeTTY hidden or unfocused, or
+    /// the tab in the background), named after it; a background main tab
+    /// gets its attention dot either way. Output the user sees does not set
+    /// off an activity watch (`TabWatch::take_fired`); a silence one that ends
+    /// in view goes quietly. A fired watch is off, so its marker goes. Runs
+    /// only while `tab_watches`; true when it asked for a paint.
+    fn service_tab_watches(&mut self, now: std::time::Instant) -> bool {
+        let (active, main_watching) = (self.active, self.main_user_watching());
+        let (mut any, mut main_changed, mut main_fired, mut painted) = (false, false, false, false);
+        for i in 0..self.tabs.len() {
+            let watched = main_tab_watched(main_watching, i, active);
+            if let Some(fired) = self.tabs[i].meta.watch.take_fired(now, watched) {
+                main_changed = true;
+                if i != active {
+                    let meta = &mut self.tabs[i].meta;
+                    meta.activity = meta.activity.max(jetty_render::TabActivity::Bell);
+                }
+                if !watched {
+                    let (summary, body) = crate::notify::watch_text(&self.main_tab_label(i), fired);
+                    self.notifier.fire(summary, body);
+                    main_fired = true;
+                }
+            }
+            any |= self.tabs[i].meta.watch.armed();
+        }
+        if main_changed && self.visible && !self.main_occluded {
+            self.request_main_paint();
+            painted = true;
+        }
+        // The taskbar / dock urgency (macOS' only signal), once until focused.
+        if main_fired && !(self.visible && self.main_focused) {
+            if let Some(w) = &self.window {
+                if bell_asks_attention(&mut self.main_attention) {
+                    w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                }
+            }
+        }
+        for dw in &mut self.detached {
+            let watched = dw.focused && !dw.occluded;
+            if let Some(fired) = dw.tab.meta.watch.take_fired(now, watched) {
+                if !dw.occluded {
+                    dw.request_paint();
+                    painted = true;
+                }
+                if !watched {
+                    let (summary, body) = crate::notify::watch_text(&format!("{} (detached)", dw.tab.title), fired);
+                    self.notifier.fire(summary, body);
+                    if bell_asks_attention(&mut dw.attention) {
+                        dw.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                    }
+                }
+            }
+            any |= dw.tab.meta.watch.armed();
+        }
+        self.tab_watches = any;
+        painted
     }
 
     /// Start the main window's event glitch (rate-limited to one per second)
@@ -11799,6 +11938,14 @@ impl App {
                         self.command_output(s, jetty_core::OutputOf::Last, copy);
                         return;
                     }
+                    // `[keys] notify_on_activity` / `notify_on_silence`: THIS
+                    // window's tab.
+                    input::KeyAction::NotifyOnActivity | input::KeyAction::NotifyOnSilence => {
+                        if let Some(id) = self.tab_id_of(s) {
+                            self.toggle_tab_watch(id, action == input::KeyAction::NotifyOnSilence, s);
+                        }
+                        return;
+                    }
                     _ => {}
                 }
                 // Whether a printable key arms this window's caret burst
@@ -13934,6 +14081,12 @@ impl ApplicationHandler<AppEvent> for App {
         if self.runsel_active {
             self.service_runsel_deadlines();
         }
+        // Tab watches (Notify on Activity / Silence): fired ones are reported
+        // HERE — after this iteration's drains — and an armed silence watch's
+        // deadline folds into WaitUntil below. One bool while none is armed.
+        if self.tab_watches {
+            painted |= self.service_tab_watches(std::time::Instant::now());
+        }
         // Trailing scrollback-search refresh (F10): a streaming burst that
         // ended inside the throttle window marked the matches dirty but never
         // got a re-collect (no later drain carries data), leaving highlights,
@@ -14352,6 +14505,17 @@ impl ApplicationHandler<AppEvent> for App {
             for tab in self.tabs.iter().chain(self.detached.iter().map(|d| &d.tab)) {
                 if let Some(p) = &tab.pending_inject {
                     merge_wake(&mut wake_at, p.deadline());
+                }
+            }
+        }
+        // Armed silence watches: one wake at the soonest deadline (fired ones
+        // were reported above, so each is strictly in the future; output
+        // pushes a deadline back without waking anything). Only while
+        // `tab_watches` — no tab is visited otherwise.
+        if self.tab_watches {
+            for tab in self.tabs.iter().chain(self.detached.iter().map(|d| &d.tab)) {
+                if let Some(d) = tab.meta.watch.wake_at() {
+                    merge_wake(&mut wake_at, d);
                 }
             }
         }
@@ -16016,7 +16180,7 @@ impl ApplicationHandler<AppEvent> for App {
                         // layers close as the tab menu takes the keyboard).
                         self.context_menu = None;
                         self.menu_hover = None;
-                        let labels = crate::detached::tab_menu_items(crate::detached::can_detach(self.tabs.len()));
+                        let labels = self.tab_menu_labels_for(self.tabs[i].id);
                         self.open_tab_menu(cx, cy, self.tabs[i].id, labels);
                     }
                     return;
@@ -16447,6 +16611,8 @@ impl ApplicationHandler<AppEvent> for App {
                         input::KeyAction::ContextMenu => "ContextMenu",
                         input::KeyAction::CopyLastOutput => "CopyLastOutput",
                         input::KeyAction::SelectLastOutput => "SelectLastOutput",
+                        input::KeyAction::NotifyOnActivity => "NotifyOnActivity",
+                        input::KeyAction::NotifyOnSilence => "NotifyOnSilence",
                         input::KeyAction::Send(_) => "Send",
                         input::KeyAction::None => "None",
                     };
@@ -16612,6 +16778,13 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     input::KeyAction::SelectLastOutput => {
                         self.command_output(Surface::Main, jetty_core::OutputOf::Last, false);
+                    }
+                    // `[keys] notify_on_activity` / `notify_on_silence` (no
+                    // default chord): the active tab's watch.
+                    input::KeyAction::NotifyOnActivity | input::KeyAction::NotifyOnSilence => {
+                        if let Some(id) = self.tab_id_of(Surface::Main) {
+                            self.toggle_tab_watch(id, action == input::KeyAction::NotifyOnSilence, Surface::Main);
+                        }
                     }
                     input::KeyAction::Send(bytes) => {
                         // Any real keystroke jumps back to the bottom so the user
