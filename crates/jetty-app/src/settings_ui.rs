@@ -1002,6 +1002,20 @@ pub static DESCS: &[Desc] = &[
         ..Desc::DEFAULT
     },
     Desc {
+        id: "summon_monitor",
+        tab: WINDOW,
+        section: "window.summon",
+        label: "Monitor",
+        kind: Kind::Choice { options: |_| pairs(&[("last", "Last used"), ("pointer", "Under pointer")]) },
+        get: |c| Val::S(c.summon_monitor.as_str().to_string()),
+        set: |c, v| {
+            if let Val::S(x) = v {
+                c.summon_monitor = crate::config::SummonMonitor::parse(&x);
+            }
+        },
+        ..Desc::DEFAULT
+    },
+    Desc {
         id: "focus_autohide",
         tab: WINDOW,
         section: "window.summon",
