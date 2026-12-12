@@ -249,6 +249,81 @@ pub fn pick_monitor<M: PartialEq + Clone>(
         .or_else(|| available.first().cloned())
 }
 
+/// The monitor under the mouse pointer: where a summon puts the window with
+/// `summon_monitor = "pointer"`. On X11 one QueryPointer on the connection
+/// kept for such requests — the root window's pixels are the monitors' own;
+/// on macOS AppKit's `NSEvent.mouseLocation` against each monitor's screen.
+/// `None` on Wayland, where a client is never told where the pointer is
+/// outside its own windows (the compositor places a summoned window itself),
+/// and when the server can't be reached: the caller then keeps the window's
+/// own monitor. A round trip: ask at a summon, never per event or frame.
+pub fn monitor_under_pointer(win: &Window) -> Option<MonitorHandle> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let pointer = x11::pointer(win)?;
+        let monitors: Vec<MonitorHandle> = win.available_monitors().collect();
+        let rects: Vec<Rect> = monitors
+            .iter()
+            .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height))
+            .collect();
+        monitor_at(pointer, &rects).and_then(|i| monitors.into_iter().nth(i))
+    }
+    #[cfg(target_os = "macos")]
+    return macos::monitor_under_pointer(win);
+    #[cfg(not(unix))]
+    {
+        let _ = win;
+        None
+    }
+}
+
+/// Which of `monitors` the point `p` is on (physical px): the one holding it
+/// (`pos_in_monitor_rect`), else the nearest — a pointer in a corner of the
+/// root window no monitor shows (side by side monitors of unequal height)
+/// still names the one beside it. `None` without monitors. Pure.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn monitor_at(p: (i32, i32), monitors: &[Rect]) -> Option<usize> {
+    let gap = |from: i32, to: i64, at: i32| (i64::from(from) - i64::from(at)).max(i64::from(at) - to).max(0);
+    monitors.iter().position(|&(x, y, w, h)| pos_in_monitor_rect(p, (x, y), (w, h))).or_else(|| {
+        (0..monitors.len()).min_by_key(|&i| {
+            let (x, y, w, h) = monitors[i];
+            let dx = gap(x, i64::from(x) + i64::from(w) - 1, p.0);
+            let dy = gap(y, i64::from(y) + i64::from(h) - 1, p.1);
+            dx * dx + dy * dy
+        })
+    })
+}
+
+/// Whether AppKit's `mouseLocation` `p` lies in the screen frame `(x, y,
+/// width, height)` — points, y growing up from the bottom of the primary
+/// screen. As AppKit's own `NSMouseInRect` for an unflipped rect: the left
+/// and top edges belong to the screen, the right and bottom ones to the next
+/// (the pointer on a screen's top row reads that screen's frame top). Pure.
+#[cfg(any(test, target_os = "macos"))]
+fn in_screen_frame(p: (f64, f64), frame: (f64, f64, f64, f64)) -> bool {
+    p.0 >= frame.0 && p.0 < frame.0 + frame.2 && p.1 > frame.1 && p.1 <= frame.1 + frame.3
+}
+
+/// Move `win` to `pos`: physical px in `monitor`'s own frame, its `position()`
+/// plus an offset at its scale — where JeTTY places a window on a monitor.
+/// On X11 every monitor shares the root window's pixels and this is
+/// `set_outer_position`. macOS has no such shared pixel grid: winit gives a
+/// monitor's origin in points × that MONITOR's scale but reads a window
+/// position at the WINDOW's scale, so a window on a Retina screen sent to a
+/// 1× one landed back on the Retina one — ask in points there.
+pub fn set_position_on(win: &Window, pos: PhysicalPosition<i32>, monitor: &MonitorHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let s = sane_scale(monitor.scale_factor());
+        win.set_outer_position(winit::dpi::LogicalPosition::new(f64::from(pos.x) / s, f64::from(pos.y) / s));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = monitor;
+        win.set_outer_position(pos);
+    }
+}
+
 /// What the desktop's own bars take from the edges of a monitor, physical px.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Insets {
@@ -417,6 +492,16 @@ fn workarea_insets(mon: Rect, area: Rect) -> Insets {
 /// "Cmd+" vs "Super+"), and (4) confined to this ONE function in the platform
 /// crate — which is what `jetty-platform` is for.
 pub fn set_window_fullscreen(win: &Window, on: bool) {
+    set_window_fullscreen_on(win, on, None);
+}
+
+/// [`set_window_fullscreen`] onto `monitor` (`None`: the window's own) — the
+/// one a summon picked (`summon_monitor = "pointer"`). X11 resolves a
+/// fullscreen with no monitor named to the one it last saw the window on,
+/// which a summon that has just moved the window across is not yet. macOS's
+/// simple fullscreen fills the screen the window is on: move it there first
+/// (`set_position_on`).
+pub fn set_window_fullscreen_on(win: &Window, on: bool, monitor: Option<MonitorHandle>) {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS;
@@ -433,7 +518,7 @@ pub fn set_window_fullscreen(win: &Window, on: bool) {
         // through the native API so the state can still be left.
     }
     if on {
-        win.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        win.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
     } else {
         win.set_fullscreen(None);
     }
@@ -605,6 +690,16 @@ pub fn dpi_physical(logical: (f64, f64), scale: f64, monitor: Option<(u32, u32)>
     (fit(logical.0, monitor.map(|m| m.0), min_logical.0), fit(logical.1, monitor.map(|m| m.1), min_logical.1))
 }
 
+/// `size` (physical px at scale `from`) at scale `to`, its logical size kept:
+/// what a window measures once it reaches a monitor of another DPI (its
+/// `ScaleFactorChanged` keeps the logical size) — the size to centre it by
+/// there. Pure.
+pub fn size_at_scale(size: PhysicalSize<u32>, from: f64, to: f64) -> PhysicalSize<u32> {
+    let k = sane_scale(to) / sane_scale(from);
+    let at = |len: u32| (f64::from(len) * k).round().max(1.0) as u32;
+    PhysicalSize::new(at(size.width), at(size.height))
+}
+
 fn sane_scale(s: f64) -> f64 {
     if s.is_finite() && s > 0.0 {
         s
@@ -658,7 +753,7 @@ pub fn hide_window(win: &Window) {
 #[cfg(target_os = "macos")]
 mod macos {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
+    use objc2_app_kit::{NSEvent, NSScreen};
     use winit::monitor::MonitorHandle;
     use winit::platform::macos::MonitorHandleExtMacOS;
 
@@ -683,6 +778,23 @@ mod macos {
             bottom: px(visible.origin.y - frame.origin.y),
             left: px(visible.origin.x - frame.origin.x),
             right: px((frame.origin.x + frame.size.width) - (visible.origin.x + visible.size.width)),
+        })
+    }
+
+    /// [`super::monitor_under_pointer`] on macOS: the monitor whose screen
+    /// frame holds `NSEvent.mouseLocation` — both in AppKit's global points,
+    /// so no scale enters. `None` off the main thread or when no screen holds
+    /// it.
+    pub(super) fn monitor_under_pointer(win: &winit::window::Window) -> Option<MonitorHandle> {
+        MainThreadMarker::new()?;
+        let p = NSEvent::mouseLocation();
+        win.available_monitors().find(|m| {
+            m.ns_screen().is_some_and(|screen| {
+                // SAFETY: as in `insets` — a connected display's NSScreen,
+                // read at once on the main thread (checked above).
+                let f = unsafe { &*screen.cast::<NSScreen>() }.frame();
+                super::in_screen_frame((p.x, p.y), (f.origin.x, f.origin.y, f.size.width, f.size.height))
+            })
         })
     }
 }
@@ -824,6 +936,16 @@ mod x11 {
             return false;
         }
         with_helper(|h| Ok(h.conn.get_input_focus()?.reply()?.focus)).is_some_and(|focus| xids.contains(&focus))
+    }
+
+    /// [`super::monitor_under_pointer`] on X11: the pointer, in root window
+    /// coordinates (the monitors' own). `None` for a window that is not an
+    /// X11 one (Wayland), for a pointer on another X screen, and when the
+    /// server can't be reached.
+    pub(super) fn pointer(win: &Window) -> Option<(i32, i32)> {
+        xid(win)?;
+        let reply = with_helper(|h| h.conn.query_pointer(h.root)?.reply())?;
+        reply.same_screen.then_some((i32::from(reply.root_x), i32::from(reply.root_y)))
     }
 
     /// [`super::work_area`] on X11: what the panels take from monitor `mon`
@@ -1191,7 +1313,8 @@ mod hide_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_monitor, pos_in_monitor_rect};
+    use super::{in_screen_frame, monitor_at, pick_monitor, pos_in_monitor_rect, size_at_scale};
+    use winit::dpi::PhysicalSize;
 
     /// Synthetic monitor for `pick_monitor`: equality by `id` (like winit's X11
     /// CRTC-id equality), geometry carried so the LIVE entry can be told apart
@@ -1287,5 +1410,58 @@ mod tests {
     #[test]
     fn pos_in_monitor_rect_rejects_everything_for_a_zero_sized_monitor() {
         assert!(!pos_in_monitor_rect((0, 0), (0, 0), (0, 0)));
+    }
+
+    /// A 1080p monitor beside a taller 1440p one, and one placed left of the
+    /// primary.
+    const LAYOUT: [super::Rect; 3] = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440), (-1280, 0, 1280, 1024)];
+
+    #[test]
+    fn the_pointer_names_the_monitor_holding_it() {
+        assert_eq!(monitor_at((10, 10), &LAYOUT), Some(0));
+        assert_eq!(monitor_at((1919, 1079), &LAYOUT), Some(0));
+        // The shared edge belongs to the monitor on the right, as for a window.
+        assert_eq!(monitor_at((1920, 0), &LAYOUT), Some(1));
+        assert_eq!(monitor_at((4479, 1439), &LAYOUT), Some(1));
+        assert_eq!(monitor_at((-1, 500), &LAYOUT), Some(2));
+    }
+
+    #[test]
+    fn a_pointer_on_no_monitor_names_the_nearest() {
+        // Below the 1080p monitor, in the root window's corner beside the
+        // taller one: the 1080p one is right above it.
+        assert_eq!(monitor_at((900, 1300), &LAYOUT), Some(0));
+        // Below the left monitor's bottom (1024), still left of x = 0.
+        assert_eq!(monitor_at((-600, 1050), &LAYOUT), Some(2));
+        // Nothing to name without monitors.
+        assert_eq!(monitor_at((0, 0), &[]), None);
+    }
+
+    #[test]
+    fn the_mouse_location_is_on_the_screen_whose_frame_holds_it() {
+        // AppKit points, y up: a 1512×982 built-in screen at the origin and a
+        // 1920×1080 one above-right of it.
+        let built_in = (0.0, 0.0, 1512.0, 982.0);
+        let external = (1512.0, 200.0, 1920.0, 1080.0);
+        assert!(in_screen_frame((700.0, 500.0), built_in));
+        // The pointer on the top row reads the frame's top: still this screen.
+        assert!(in_screen_frame((700.0, 982.0), built_in));
+        assert!(!in_screen_frame((700.0, 0.0), built_in), "the bottom edge is the screen below's");
+        // The shared vertical edge is the right-hand screen's.
+        assert!(!in_screen_frame((1512.0, 500.0), built_in));
+        assert!(in_screen_frame((1512.0, 500.0), external));
+        assert!(in_screen_frame((3000.0, 1280.0), external));
+        assert!(!in_screen_frame((3000.0, 150.0), external));
+    }
+
+    #[test]
+    fn a_size_at_another_scale_keeps_its_logical_size() {
+        let size = PhysicalSize::new(1000, 640);
+        assert_eq!(size_at_scale(size, 1.0, 2.0), PhysicalSize::new(2000, 1280));
+        assert_eq!(size_at_scale(PhysicalSize::new(2000, 1280), 2.0, 1.0), size);
+        assert_eq!(size_at_scale(size, 1.0, 1.5), PhysicalSize::new(1500, 960));
+        // Same scale: unchanged; a broken scale reads as 1×.
+        assert_eq!(size_at_scale(size, 1.25, 1.25), size);
+        assert_eq!(size_at_scale(size, f64::NAN, 0.0), size);
     }
 }
