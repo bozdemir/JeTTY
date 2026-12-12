@@ -193,7 +193,7 @@ impl TabMeta {
 
     /// What the tab bar draws for this tab beyond its title.
     pub(crate) fn deco(&self) -> TabDeco {
-        TabDeco { activity: self.activity, progress: self.progress, color: self.color }
+        TabDeco { activity: self.activity, progress: self.progress, color: self.color, ..TabDeco::default() }
     }
 }
 

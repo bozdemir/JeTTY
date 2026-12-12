@@ -231,6 +231,9 @@ pub struct TabDeco {
     pub progress: Option<Progress>,
     /// Per-tab color: an ANSI palette index 1..=6 ([`TAB_COLORS`]).
     pub color: Option<u8>,
+    /// A one-shot "notify on activity / silence" watch is armed: a small eye
+    /// after the title ([`push_watch_mark`]), on the active tab too.
+    pub watch: bool,
 }
 
 /// Bar-wide drawing options (the chrome config keys + pointer state).
@@ -540,6 +543,32 @@ fn push_badge(quads: &mut Vec<Rect>, act: TabActivity, x: f32, y: f32, d: f32, c
         }
         _ => quads.push(Rect::rounded(x, y, d, d, rgba(c), d / 2.0)),
     }
+}
+
+/// The watch marker's size and its gap after the title, in design px.
+const WATCH_MARK_W: f32 = 10.0;
+const WATCH_MARK_H: f32 = 6.0;
+const WATCH_MARK_GAP: f32 = 5.0;
+
+/// Title room a watched tab gives up for its marker.
+fn watch_mark_room(cm: ChromeMetrics) -> f32 {
+    cm.px(WATCH_MARK_W + WATCH_MARK_GAP)
+}
+
+/// The "watched" marker — a small eye: an oval outline with a pupil — whose
+/// left edge sits `WATCH_MARK_GAP` after a title ending at `title_end`,
+/// vertically centered in a bar `h` tall, in the title's color `c` over the
+/// tab's `under` color. Quads only: no glyph a UI font may lack.
+fn push_watch_mark(quads: &mut Vec<Rect>, title_end: f32, h: f32, cm: ChromeMetrics, c: [u8; 3], under: [u8; 3]) {
+    let rgba = |c: [u8; 3]| [c[0], c[1], c[2], 255];
+    let (w, eh) = (cm.px(WATCH_MARK_W).round(), cm.px(WATCH_MARK_H).round());
+    let (x, y) = ((title_end + cm.px(WATCH_MARK_GAP)).round(), ((h - eh) / 2.0).round());
+    let line = cm.px(1.0).round().max(1.0);
+    quads.push(Rect::rounded(x, y, w, eh, rgba(c), eh / 2.0));
+    let (iw, ih) = (w - line * 2.0, eh - line * 2.0);
+    quads.push(Rect::rounded(x + line, y + line, iw, ih, rgba(under), ih / 2.0));
+    let d = ih.max(1.0);
+    quads.push(Rect::rounded(x + (w - d) / 2.0, y + (eh - d) / 2.0, d, d, rgba(c), d / 2.0));
 }
 
 /// The color of a progress report's bar.
@@ -972,6 +1001,12 @@ pub fn build_tab_bar_styled(
             let mut shown = fit_tail(m, buf, (title_max_w - caret_w).max(0.0), true);
             shown.push('|');
             title_labels.push((shown, title_x, label_y, colors.title));
+        } else if d.watch {
+            // A watched tab's title gives up room for its marker after it.
+            let shown = fit_head(m, title, (title_max_w - watch_mark_room(cm)).max(0.0), true);
+            let end = title_x + m.title_w(&shown);
+            push_watch_mark(&mut quads, end, h, cm, colors.title, colors.fill.unwrap_or(ui.bg));
+            title_labels.push((shown, title_x, label_y, colors.title));
         } else {
             let shown = fit_head(m, title, title_max_w, true);
             title_labels.push((shown, title_x, label_y, colors.title));
@@ -1210,7 +1245,13 @@ pub fn build_detached_bar_styled(
         let cell = TabCell { x: left, w: tab_w };
         let lead = paint_tab_body(&mut quads, opts.style, sm, cm, &cell, h, &colors, true, false);
         let title_x = left + cm.px(sm.title_pad) + lead;
-        let shown = fit_head(m, title, (tab_w - cm.px(sm.title_pad) - lead - cm.px(8.0)).max(0.0), true);
+        let mark_room = if deco.watch { watch_mark_room(cm) } else { 0.0 };
+        let room = (tab_w - cm.px(sm.title_pad) - lead - cm.px(8.0) - mark_room).max(0.0);
+        let shown = fit_head(m, title, room, true);
+        if deco.watch {
+            let end = title_x + m.title_w(&shown);
+            push_watch_mark(&mut quads, end, h, cm, colors.title, colors.fill.unwrap_or(ui.bg));
+        }
         title_labels.push((shown, title_x, cm.px(LABEL_Y), colors.title));
         if let (true, Some(p)) = (opts.progress, deco.progress.as_ref()) {
             // The detached tab has no "×": its bar runs to the tab's right pad.
@@ -2227,9 +2268,10 @@ mod tests {
             TabDeco {
                 activity: TabActivity::Failed,
                 progress: prog(ProgressState::Indeterminate, None),
+                watch: true,
                 ..Default::default()
             },
-            TabDeco::default(),
+            TabDeco { watch: true, ..Default::default() },
         ];
         for style in TabStyle::ALL {
             for (dpi, font) in [(1.0, 16.0), (1.0, 28.0), (2.0, 16.0), (2.0, 17.0), (1.25, 22.0)] {
@@ -2263,6 +2305,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_watched_tab_shows_its_eye_after_the_title_active_or_not() {
+        let tabs = vec![
+            ("Tab 1".to_string(), true),
+            ("a long title that fills the whole tab".to_string(), false),
+            ("Tab 3".to_string(), false),
+        ];
+        let plain = [TabDeco::default(); 3];
+        let watched = [TabDeco { watch: true, ..Default::default() }; 3];
+        for style in TabStyle::ALL {
+            let before = styled(1400, &tabs, &plain, &opts(style));
+            let after = styled(1400, &tabs, &watched, &opts(style));
+            // Three quads (outline, hollow, pupil) per tab, active one included;
+            // the hit geometry is untouched.
+            assert_eq!(after.quads.len(), before.quads.len() + 9, "{style:?}");
+            for (a, b) in after.tab_rects.iter().zip(&before.tab_rects) {
+                assert!(same_rect(a, b), "{style:?}: a marker moved a tab");
+            }
+            for i in 0..3 {
+                let title = &after.title_labels[i];
+                let end = title.1 + mono().title_w(&title.0);
+                let eye = after
+                    .quads
+                    .iter()
+                    .find(|q| q.x > end && q.x < end + 8.0 && (q.w - WATCH_MARK_W).abs() < 0.01)
+                    .unwrap_or_else(|| panic!("{style:?}: no eye after {:?}", title.0));
+                // Clear of the next tab, and of this tab's close box.
+                assert!(eye.x + eye.w <= after.tab_rects[i].x + after.tab_rects[i].w, "{style:?}");
+                if after.close_rects[i].w > 0.0 {
+                    assert!(eye.x + eye.w <= after.close_rects[i].x + 0.5, "{style:?}: eye under the ×");
+                }
+            }
+            // The long title gave up room for it.
+            assert!(after.title_labels[1].0.chars().count() < before.title_labels[1].0.chars().count());
+            assert_eq!(after.title_labels[0].0, "Tab 1", "a short title keeps every char");
+        }
+        // The detached bar's lone tab marks it the same way.
+        let d = |deco: &TabDeco| {
+            build_detached_bar_styled(800, "Tab 3", &theme(), CtrlHover::None, &mut mono(), CM, deco, &TabBarOpts::default())
+        };
+        assert_eq!(d(&watched[0]).quads.len(), d(&plain[0]).quads.len() + 3);
     }
 
     #[test]

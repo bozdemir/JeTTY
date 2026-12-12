@@ -71,6 +71,8 @@
 ///                    JETTY_SHOT_PROGRESS_BAR=0 hides progress (`progress_bar`).
 ///   JETTY_SHOT_TAB_COLORS — comma list of per-tab colors (palette 1–6, `-`
 ///                    for none), aligned with the tabs.
+///   JETTY_SHOT_TAB_WATCH — comma list aligned with the tabs: `1` marks a
+///                    tab watched (notify on activity / silence), `0` not.
 ///   JETTY_SHOT_TAB_MENU — "1" draws the tab context menu under tab 1;
 ///                    "colors" its Color ▸ list with swatches.
 ///                    JETTY_SHOT_TAB_MENU_HOVER=n highlights row n.
@@ -2481,13 +2483,14 @@ fn shot_progress(s: &str) -> Option<jetty_core::Progress> {
 }
 
 /// Per-tab decoration from JETTY_SHOT_TABBAR_ACTIVITY / _TAB_PROGRESS /
-/// _TAB_COLORS, `n` entries long.
+/// _TAB_COLORS / _TAB_WATCH, `n` entries long.
 fn shot_tab_deco(n: usize) -> Vec<jetty_render::TabDeco> {
     let list = |k: &str| -> Vec<String> {
         std::env::var(k).map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default()
     };
     let (acts, progs, colors) =
         (list("JETTY_SHOT_TABBAR_ACTIVITY"), list("JETTY_SHOT_TAB_PROGRESS"), list("JETTY_SHOT_TAB_COLORS"));
+    let watch = list("JETTY_SHOT_TAB_WATCH");
     (0..n)
         .map(|i| jetty_render::TabDeco {
             activity: match acts.get(i).map(|s| s.trim()) {
@@ -2499,6 +2502,7 @@ fn shot_tab_deco(n: usize) -> Vec<jetty_render::TabDeco> {
             },
             progress: progs.get(i).and_then(|s| shot_progress(s)),
             color: colors.get(i).and_then(|s| s.trim().parse::<u8>().ok()).and_then(jetty_render::valid_tab_color),
+            watch: watch.get(i).is_some_and(|s| s.trim() == "1"),
         })
         .collect()
 }
