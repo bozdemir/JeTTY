@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.32.0] — 2026-12-12
+
+**Shell integration that sets itself up, a summon key that works on Wayland,
+and the terminal you can click: open files from compiler errors, move the
+cursor with the mouse, watch a tab, summon on the monitor you're using.**
+
+### Added
+- **Shell integration is automatic.** The zsh, bash or fish a tab starts loads
+  it with no line in your rc file, after your own startup files, which run
+  unchanged and are never edited. It stands down where your rc line or
+  powerlevel10k already provides the marks. `shell_integration = "off"` turns
+  it off; the rc line is now only needed for shells JeTTY didn't start (nested,
+  ssh, tmux).
+- **Wayland: the summon hotkey works without setup** where the desktop has the
+  GlobalShortcuts portal (Plasma 6, GNOME 48+, Hyprland, …): JeTTY asks it to
+  bind `summon_hotkey` (confirm the key if the desktop shows a dialog), and an
+  edit of the key applies right away. Elsewhere it says once to bind
+  `jetty --toggle` in your compositor; `summon_hotkey = "none"` silences that.
+- **Ctrl+click a file name** as compilers, `grep -n`, ripgrep and test runners
+  print it (`src/main.rs:3:5`, `main.c:12:`, `~/notes.md`) to open it in your
+  editor at that line and column; hint mode's Alt opens a path the same way.
+  `editor` is a command template with `{file}` / `{line}` / `{col}`, run without
+  a shell, and `editor_in_tab` picks a new tab or a separate window; unset,
+  `$VISUAL` / `$EDITOR` opens in a new tab. The name is looked up only on the
+  click, off the UI thread, and only a regular file opens — never through the
+  system opener.
+- **Click to move the cursor** — with shell integration, a plain click on the
+  command line you're typing moves the cursor there. Shells that ask for clicks
+  (fish 4, kitty's `click_events`) get the click; others get arrow keys,
+  honouring DECCKM and the kitty keyboard protocol. A drag still selects and a
+  double click still selects a word; `click_to_move_cursor = false` turns it
+  off.
+- **Notify on Activity / Notify on Silence**: right-click a tab (or use the
+  palette) to be told once at its next output you aren't looking at, or once it
+  has printed nothing for `silence_seconds` (30 s). A small eye after the title
+  shows the watch is armed; it works in detached windows and costs nothing while
+  no tab is watched. `[keys] notify_on_activity` / `notify_on_silence` (no
+  default chord).
+- **`summon_monitor = "pointer"`** (Settings › Window › Monitor): the hotkey,
+  `jetty --toggle/--show/--new-tab` and a Dock click bring JeTTY up on the
+  monitor under the mouse pointer — centred there (or at your spot if it's on
+  that monitor), docked to its top, or filling it. On Wayland the compositor
+  picks the monitor.
+
 ## [0.31.0] — 2026-12-12
 
 **Open tabs from anywhere, copy a command's output, let programs notify you, and
