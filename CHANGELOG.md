@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.31.0] — 2026-12-12
+
+**Open tabs from anywhere, copy a command's output, let programs notify you, and
+keep JeTTY running when the last tab closes.**
+
+### Added
+- **`jetty --new-tab [--cwd DIR] [-- COMMAND …]`** opens a tab in the running
+  JeTTY — in DIR (default: where you are), running COMMAND (default: your
+  shell) — and summons it; with none running, JeTTY starts with that tab.
+  `jetty -e COMMAND …` and `--working-directory DIR` follow the launcher
+  conventions: the command runs exactly as given, with no shell in between; its
+  tab closes when it exits, or stays open showing the error if it fails right
+  away; a command that can't start says why.
+- **"Open terminal here" works.** The desktop entry has a **New Tab** action and
+  the xdg-terminal-exec keys, so `xdg-terminal-exec` and the file managers using
+  it open commands and folders in a JeTTY tab.
+- **Copy or select a command's output** (shell integration): right-click it for
+  **Copy Output** / **Select Output**, or run **Copy last command's output** /
+  **Select last command's output** from the palette (`[keys] copy_last_output`
+  / `select_last_output`, unbound by default). Never the prompt or the command
+  line; trailing blank lines dropped. Output partly scrolled out of the
+  scrollback copies what is left and says so; when JeTTY can't find the output,
+  the pill says why.
+- **Programs can notify you.** A program's own desktop notification — `OSC 9`,
+  `OSC 777 ; notify` and kitty's `OSC 99` (title, body, chunks, base64) — shows
+  when its tab is out of sight, as `JeTTY · <tab>: <title>`, and lights the
+  tab's dot. One line each (title ≤ 64, body ≤ 256 characters); a tab shows 3 in
+  a row, then 1 every 5 s. ConEmu's `OSC 9;n` commands are not notifications.
+  New key `program_notifications` (default on).
+- **`close_last_tab = "hide"`** (Settings › Window › Last tab closed): closing
+  the last tab, or exiting its shell, hides JeTTY instead of quitting,
+  Yakuake-style. The summon hotkey keeps working and the next summon opens a
+  fresh tab. The default stays `"quit"`.
+
+### Security
+- Every JeTTY toast, Run & Notify included, starts with `JeTTY · <tab>`, and its
+  body is markup-escaped, so a program's text can't pass for another app or the
+  system, or carry a link or an image.
+
+### Development
+- Debug and test builds keep line tables for JeTTY's code and no debug info for
+  dependencies: a full debug build, the test suite and clippy take ~3 GB instead
+  of tens of gigabytes.
+- A text test no longer depends on which fixed-pitch font a machine lists first.
+
 ## [0.30.0] — 2026-10-10
 
 **The rest of the whole-codebase scan: Wayland that summons, a terminal that stays
