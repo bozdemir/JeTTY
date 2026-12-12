@@ -1480,6 +1480,10 @@ pub struct LinkHit {
     pub file: Option<FileTarget>,
 }
 
+/// What a hover looks for in a logical line ([`crate::url::find_url_at`],
+/// [`crate::hints::path_at`]): the half-open char range covering an index.
+type LineFinder = fn(&[char], usize) -> Option<(usize, usize)>;
+
 /// A local file a link names: the file found on disk (an absolute path) and
 /// the line and column of a `path:line:col` reference
 /// ([`crate::hints::split_location`]).
@@ -5509,7 +5513,7 @@ impl Terminal {
     /// What `find` matches in the logical line around buffer point `pt`
     /// ([`Terminal::logical_line_match`]), with its viewport underline spans:
     /// the char range mapped back to cells, visible rows only.
-    fn line_match_at(&self, pt: Point, find: fn(&[char], usize) -> Option<(usize, usize)>) -> Option<LinkHit> {
+    fn line_match_at(&self, pt: Point, find: LineFinder) -> Option<LinkHit> {
         let display_offset = self.term.grid().display_offset();
         let (start_line, chars, s, e) = self.logical_line_match(pt, find)?;
         let uri: String = chars[s..e].iter().collect();
@@ -5543,7 +5547,7 @@ impl Terminal {
     fn logical_line_match(
         &self,
         pt: Point,
-        find: fn(&[char], usize) -> Option<(usize, usize)>,
+        find: LineFinder,
     ) -> Option<(i32, Vec<char>, usize, usize)> {
         let grid = self.term.grid();
         let last_col = Column(self.cols - 1);
