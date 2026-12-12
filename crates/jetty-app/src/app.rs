@@ -1186,6 +1186,9 @@ pub struct App {
     /// Shell to launch (the `shell` config key). Empty = auto-detect
     /// ($SHELL → passwd → /bin/bash); a path forces that shell.
     shell: String,
+    /// Whether a new tab's shell loads the shell-integration snippet with no
+    /// rc line (`shell_integration`; read when a tab starts).
+    shell_integration: crate::config::ShellIntegration,
     /// The `editor` a Ctrl+clicked file name opens in (empty: `$VISUAL` /
     /// `$EDITOR`, else the platform opener) and whether it runs in a new tab
     /// (`editor_in_tab`) — see `crate::editor`. Read per click.
@@ -2442,6 +2445,7 @@ impl App {
             #[cfg(all(unix, not(target_os = "macos")))]
             summon_portal: None,
             shell: String::new(),
+            shell_integration: crate::config::ShellIntegration::Auto,
             editor: String::new(),
             editor_in_tab: true,
             top_flush_pos: false,
@@ -2758,6 +2762,7 @@ impl App {
         startup_warnings.extend(problem);
         app.summon_hotkey = cfg.summon_hotkey;
         app.shell = cfg.shell;
+        app.shell_integration = cfg.shell_integration;
         app.editor = cfg.editor;
         app.editor_in_tab = cfg.editor_in_tab;
         app.welcome_open = cfg.show_welcome;
@@ -3060,6 +3065,7 @@ impl App {
             launch_at_login: self.launch_at_login,
             summon_hotkey: self.summon_hotkey.clone(),
             shell: self.shell.clone(),
+            shell_integration: self.shell_integration,
             editor: self.editor.clone(),
             editor_in_tab: self.editor_in_tab,
             tab_bar_position: if self.tab_bar_bottom { "bottom" } else { "top" }.to_string(),
@@ -4021,6 +4027,7 @@ impl App {
         self.cfg_show_welcome = cfg.show_welcome;
         // shell: mirror so new tabs spawned after the reload use the edited shell.
         self.shell = cfg.shell.clone();
+        self.shell_integration = cfg.shell_integration;
         // editor: read per click — the next one uses the edited command.
         self.editor = cfg.editor.clone();
         self.editor_in_tab = cfg.editor_in_tab;
@@ -4868,9 +4875,11 @@ impl App {
             .unwrap_or((0, 0));
         let spawn_cwd = cwd.clone();
         // COLORFGBG: the dark/light hint of the theme on screen; and where the
-        // shell-integration line finds its snippet.
+        // shell finds its shell-integration snippet — or, "auto", loads it.
         let mut env = colorfgbg_env(&self.active_theme);
-        env.extend(crate::shell_integration::shell_env());
+        let auto_integration = self.shell_integration == crate::config::ShellIntegration::Auto;
+        let (integration, inject) = crate::shell_integration::shell_env(auto_integration);
+        env.extend(integration);
         let wake = move || {
             let _ = proxy_wake.send_event(AppEvent::Wake);
         };
@@ -4879,7 +4888,7 @@ impl App {
         let spawned = if runs_program {
             PtySession::spawn_program(w, h, px_w, px_h, shell, argv, cwd, env, wake)
         } else {
-            PtySession::spawn_with_env(w, h, px_w, px_h, shell, cwd, env, wake)
+            PtySession::spawn_with_env(w, h, px_w, px_h, shell, cwd, env, inject, wake)
         };
         let pty = match spawned {
             Ok(p) => p,
@@ -15035,6 +15044,7 @@ impl ApplicationHandler<AppEvent> for App {
         let proxy_wake = self.proxy.clone();
         let shell = self.opt_shell();
         let first_shell_env = self.first_shell_env();
+        let auto_integration = self.shell_integration == crate::config::ShellIntegration::Auto;
         // `jetty --new-tab` / `-e` with no JeTTY running: the first tab is the
         // one it asked for.
         let first = self.first_tab.take().unwrap_or_default();
@@ -15042,7 +15052,8 @@ impl ApplicationHandler<AppEvent> for App {
         let pty_handle = std::thread::spawn(move || {
             // The shell-integration snippets are written here, off the main thread.
             let mut env = first_shell_env.resolve();
-            env.extend(crate::shell_integration::shell_env());
+            let (integration, inject) = crate::shell_integration::shell_env(auto_integration);
+            env.extend(integration);
             let wake = move || {
                 let _ = proxy_wake.send_event(AppEvent::Wake);
             };
@@ -15050,7 +15061,7 @@ impl ApplicationHandler<AppEvent> for App {
             // the immediate resize once the cell metrics are known (see below).
             let (cols, rows) = (FALLBACK_COLS as u16, FALLBACK_ROWS as u16);
             if first.argv.is_empty() {
-                return (PtySession::spawn_with_env(cols, rows, 0, 0, shell, first.cwd, env, wake), None);
+                return (PtySession::spawn_with_env(cols, rows, 0, 0, shell, first.cwd, env, inject, wake), None);
             }
             let program = PtySession::spawn_program(
                 cols,
@@ -15068,7 +15079,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // A command that can't start: the shell takes its place, saying
                 // why — a window must have a tab.
                 Err(e) => (
-                    PtySession::spawn_with_env(cols, rows, 0, 0, shell, first.cwd, env, wake),
+                    PtySession::spawn_with_env(cols, rows, 0, 0, shell, first.cwd, env, inject, wake),
                     Some(format!("couldn't run {e} — your shell runs instead")),
                 ),
             }

@@ -294,6 +294,14 @@ pub(crate) fn choices() -> Vec<Choice> {
             canon: |s| recognize(s, |x| WindowMode::from_config(x).to_config(), &[]),
         },
         Choice {
+            path: &["shell_integration"],
+            values: || {
+                use super::ShellIntegration as S;
+                [S::Auto, S::Off].iter().map(|m| m.as_str()).collect()
+            },
+            canon: |s| recognize(s, |x| super::ShellIntegration::parse(x).as_str(), &[]),
+        },
+        Choice {
             path: &["close_last_tab"],
             values: || {
                 use super::CloseLastTab as C;

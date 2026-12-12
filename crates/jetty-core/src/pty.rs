@@ -296,6 +296,94 @@ struct SpawnPlan {
     program: Option<Vec<std::ffi::OsString>>,
     cwd: Option<std::path::PathBuf>,
     env: Vec<(String, String)>,
+    /// Where a shell JeTTY recognises loads its shell-integration snippet
+    /// with no rc line (`shell_integration = "auto"`); `None` for a program.
+    inject: Option<ShellInjection>,
+}
+
+/// Where JeTTY's shell-integration snippet is, for a shell it starts to load
+/// it with no line in the user's rc file (`shell_integration = "auto"`), the
+/// way kitty and Ghostty do: each shell through a door its own startup
+/// leaves open ([`shell_injection_env`]). The files are the app's.
+#[derive(Clone, Debug)]
+pub struct ShellInjection {
+    /// zsh: a `ZDOTDIR` whose `.zshenv` puts the user's back, sources their
+    /// `.zshenv`, and loads the snippet at the first prompt — after `.zshrc`.
+    pub zdotdir: std::path::PathBuf,
+    /// bash: the `$ENV` file bash in POSIX mode reads instead of its startup
+    /// files: it leaves POSIX mode, reads the files bash would have, then
+    /// loads the snippet.
+    pub bash_env: std::path::PathBuf,
+    /// fish: a data directory put first in `XDG_DATA_DIRS`, whose
+    /// `fish/vendor_conf.d` puts `XDG_DATA_DIRS` back and loads the snippet.
+    pub fish_data_dir: std::path::PathBuf,
+}
+
+/// The variables that make `shell` (a path, known by its file name) load
+/// JeTTY's snippet through `inject`, on top of the environment it would get
+/// (`get` reads it) — none for a shell JeTTY does not inject into. Each is
+/// put back inside the shell before the user's own files run, so neither they
+/// nor what the shell starts (a nested `zsh`, `sudo -s`, ssh) see a JeTTY
+/// `ZDOTDIR`, `ENV` or `XDG_DATA_DIRS`:
+/// * zsh: `ZDOTDIR` — the user's, if set, in `JETTY_ZSH_ZDOTDIR`.
+/// * bash: `POSIXLY_CORRECT`, and `ENV` — the user's, if set, in
+///   `JETTY_BASH_ENV`. In POSIX mode an interactive bash reads `$ENV` and no
+///   startup file, so ours reads the ones bash would have, login shell or
+///   not. POSIX mode also picks two defaults of its own at startup
+///   (`HISTFILE` `~/.sh_history`, `MAILCHECK` 600): bash's are exported for
+///   it unless set, and un-exported again (`JETTY_BASH_UNEXPORT`). Not for a
+///   bash already in POSIX mode, nor macOS's `/bin/bash`, whose patched 3.2
+///   never reads `$ENV`; `sh` is left alone, whatever it is.
+/// * fish: `XDG_DATA_DIRS`, with our directory first (before the XDG default,
+///   `/usr/local/share:/usr/share`, when unset — as fish reads it) — the
+///   user's, empty for none, in `JETTY_FISH_XDG_DATA_DIRS`.
+pub fn shell_injection_env(
+    shell: &str,
+    inject: &ShellInjection,
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let mut vars = Vec::new();
+    match shell.rsplit('/').next().unwrap_or(shell) {
+        "zsh" => {
+            let Some(zdotdir) = inject.zdotdir.to_str() else { return vars };
+            vars.push(("ZDOTDIR", zdotdir.to_string()));
+            if let Some(user) = get("ZDOTDIR") {
+                vars.push(("JETTY_ZSH_ZDOTDIR", user));
+            }
+        }
+        "bash" => {
+            // bash expands `$ENV` (`$`, `` ` ``, quotes) before reading it.
+            let env = inject.bash_env.to_str().filter(|p| !p.contains(['$', '`', '\\', '\'', '"']));
+            let apple = cfg!(target_os = "macos") && shell == "/bin/bash";
+            let Some(env) = env.filter(|_| !apple && get("POSIXLY_CORRECT").is_none()) else { return vars };
+            vars.push(("POSIXLY_CORRECT", "1".to_string()));
+            vars.push(("ENV", env.to_string()));
+            if let Some(user) = get("ENV") {
+                vars.push(("JETTY_BASH_ENV", user));
+            }
+            let mut unexport = Vec::new();
+            if let Some(home) = get("HOME").filter(|_| get("HISTFILE").is_none()) {
+                vars.push(("HISTFILE", format!("{home}/.bash_history")));
+                unexport.push("HISTFILE");
+            }
+            if get("MAILCHECK").is_none() {
+                vars.push(("MAILCHECK", "60".to_string()));
+                unexport.push("MAILCHECK");
+            }
+            if !unexport.is_empty() {
+                vars.push(("JETTY_BASH_UNEXPORT", unexport.join(" ")));
+            }
+        }
+        "fish" => {
+            let Some(data) = inject.fish_data_dir.to_str().filter(|d| !d.contains(':')) else { return vars };
+            let user = get("XDG_DATA_DIRS").unwrap_or_default();
+            let rest = if user.is_empty() { "/usr/local/share:/usr/share" } else { &user };
+            vars.push(("XDG_DATA_DIRS", format!("{data}:{rest}")));
+            vars.push(("JETTY_FISH_XDG_DATA_DIRS", user));
+        }
+        _ => {}
+    }
+    vars
 }
 
 /// How soon after starting an unsuccessful exit means "this shell could not
@@ -759,6 +847,12 @@ const INHERITED_ENV_DENYLIST: &[&str] = &[
     // Another JeTTY's shell-integration snippets (this one was started from
     // its shell): the app exports this run's own, when it could write them.
     "JETTY_SHELL_INTEGRATION_DIR",
+    // What a JeTTY injecting its snippet saved of the user's environment
+    // (`shell_injection_env`), should one outlive its shell's startup.
+    "JETTY_ZSH_ZDOTDIR",
+    "JETTY_BASH_ENV",
+    "JETTY_BASH_UNEXPORT",
+    "JETTY_FISH_XDG_DATA_DIRS",
 ];
 
 /// `(variable, marker)`: git hooks a VS Code / Cursor terminal sets — its
@@ -1054,13 +1148,15 @@ impl PtySession {
         cwd: Option<std::path::PathBuf>,
         on_data: impl Fn() + Send + 'static,
     ) -> std::io::Result<PtySession> {
-        Self::spawn_with_env(cols, rows, px_w, px_h, shell_override, cwd, Vec::new(), on_data)
+        Self::spawn_with_env(cols, rows, px_w, px_h, shell_override, cwd, Vec::new(), None, on_data)
     }
 
     /// [`PtySession::spawn`], with `env` exported to the shell on top of (and
     /// overriding) the inherited environment and JeTTY's own variables — e.g.
     /// `COLORFGBG` describing the theme on screen
-    /// ([`crate::contrast::colorfgbg`]).
+    /// ([`crate::contrast::colorfgbg`]) — and, with `inject`, the variables
+    /// that make the shell that starts load JeTTY's shell-integration snippet
+    /// ([`shell_injection_env`]).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_env(
         cols: u16,
@@ -1070,6 +1166,7 @@ impl PtySession {
         shell_override: Option<String>,
         cwd: Option<std::path::PathBuf>,
         env: Vec<(String, String)>,
+        inject: Option<ShellInjection>,
         on_data: impl Fn() + Send + 'static,
     ) -> std::io::Result<PtySession> {
         // The shell the caller explicitly requested (config `shell` override),
@@ -1077,8 +1174,13 @@ impl PtySession {
         let requested = shell_override.clone().filter(|s| !s.is_empty());
         // A vanished directory silently degrades to existing behavior;
         // portable-pty re-guards (non-dir → home) at exec time.
-        let plan =
-            SpawnPlan { candidates: shell_candidates(shell_override), program: None, cwd: cwd.filter(|d| d.is_dir()), env };
+        let plan = SpawnPlan {
+            candidates: shell_candidates(shell_override),
+            program: None,
+            cwd: cwd.filter(|d| d.is_dir()),
+            env,
+            inject,
+        };
         // Shared so the reader thread (coalesced output / EOF wakes), the waiter
         // thread (exit wake) and `rearm_wake` can all drive it. `spawn`'s
         // `on_data` is only `Send`, so it can't be cloned across threads
@@ -1129,7 +1231,8 @@ impl PtySession {
         if let Some(dir) = cwd.as_deref().filter(|d| !d.is_dir()) {
             return Err(Error::new(ErrorKind::NotFound, format!("\"{}\": not a directory", dir.display())));
         }
-        let plan = SpawnPlan { candidates: shell_candidates(shell_override), program: Some(argv), cwd, env };
+        let plan =
+            SpawnPlan { candidates: shell_candidates(shell_override), program: Some(argv), cwd, env, inject: None };
         let wake: Wake = Arc::new(Mutex::new(Box::new(on_data)));
         let size = PtySize { rows, cols, pixel_width: px_w, pixel_height: px_h };
         Self::spawn_plan(size, plan, 0, wake).map_err(|e| Error::new(e.kind(), program_error(&program, &e.to_string())))
@@ -1215,6 +1318,14 @@ impl PtySession {
             }
             for (key, value) in env {
                 cmd.env(key, value);
+            }
+            // `shell_integration = "auto"`: the shell loads JeTTY's snippet with
+            // no line in the user's rc file. Only a shell: a program runs as given.
+            if let (None, Some(inject)) = (&plan.program, &plan.inject) {
+                let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str()).map(str::to_string);
+                for (key, value) in shell_injection_env(shell, inject, get) {
+                    cmd.env(key, value);
+                }
             }
             // A shell started from JeTTY.app gets no locale from launchd: the
             // system's, in UTF-8, unless one is set (`shell_locale`).
@@ -1690,6 +1801,111 @@ mod tests {
         }
         assert!(vars.contains(&"JETTY_TEST_HIDDEN_VAR"), "a variable JeTTY set for itself");
         assert!(!vars.contains(&"PATH") && !vars.contains(&"HOME"), "the rest is inherited");
+    }
+
+    fn injection() -> ShellInjection {
+        ShellInjection {
+            zdotdir: "/run/user/1000/jetty-shell-1/zsh".into(),
+            bash_env: "/run/user/1000/jetty-shell-1/bash/startup.bash".into(),
+            fish_data_dir: "/run/user/1000/jetty-shell-1".into(),
+        }
+    }
+
+    /// [`shell_injection_env`] for `shell` in an environment of `vars`.
+    fn injected(shell: &str, vars: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+        let get = |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string());
+        shell_injection_env(shell, &injection(), get)
+    }
+
+    fn owned(vars: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        vars.iter().map(|&(k, v)| (k, v.to_string())).collect()
+    }
+
+    #[test]
+    fn zsh_is_injected_through_zdotdir_keeping_the_users() {
+        let ours = "/run/user/1000/jetty-shell-1/zsh";
+        assert_eq!(injected("/usr/bin/zsh", &[]), owned(&[("ZDOTDIR", ours)]), "none set: the shim unsets it");
+        assert_eq!(
+            injected("/bin/zsh", &[("ZDOTDIR", "/home/u/.config/zsh")]),
+            owned(&[("ZDOTDIR", ours), ("JETTY_ZSH_ZDOTDIR", "/home/u/.config/zsh")]),
+        );
+        // Set but empty is set: zsh reads `/.zshenv` then, and so does the shim.
+        assert_eq!(injected("zsh", &[("ZDOTDIR", "")]), owned(&[("ZDOTDIR", ours), ("JETTY_ZSH_ZDOTDIR", "")]));
+    }
+
+    #[test]
+    fn bash_is_injected_through_posix_mode_and_env_keeping_bashs_defaults() {
+        let ours = "/run/user/1000/jetty-shell-1/bash/startup.bash";
+        assert_eq!(
+            injected("/usr/bin/bash", &[("HOME", "/home/u")]),
+            owned(&[
+                ("POSIXLY_CORRECT", "1"),
+                ("ENV", ours),
+                ("HISTFILE", "/home/u/.bash_history"),
+                ("MAILCHECK", "60"),
+                ("JETTY_BASH_UNEXPORT", "HISTFILE MAILCHECK"),
+            ]),
+        );
+        // The user's ENV comes back; their HISTFILE and MAILCHECK are left be.
+        assert_eq!(
+            injected(
+                "/usr/local/bin/bash",
+                &[("HOME", "/home/u"), ("ENV", "/home/u/.shrc"), ("HISTFILE", "/tmp/h"), ("MAILCHECK", "5")]
+            ),
+            owned(&[("POSIXLY_CORRECT", "1"), ("ENV", ours), ("JETTY_BASH_ENV", "/home/u/.shrc")]),
+        );
+    }
+
+    #[test]
+    fn bash_is_left_alone_where_env_would_not_be_read_as_ours() {
+        // Already in POSIX mode: the user's own ENV is what it reads.
+        assert_eq!(injected("/usr/bin/bash", &[("POSIXLY_CORRECT", "")]), Vec::new());
+        // `sh` — bash in sh mode, dash, anything — and restricted bash, which
+        // may not unset ENV.
+        for shell in ["/bin/sh", "/usr/bin/rbash", "/usr/bin/dash", "/usr/bin/ksh", "/usr/bin/nu", "bash5"] {
+            assert_eq!(injected(shell, &[("HOME", "/h")]), Vec::new(), "{shell}");
+        }
+        // A path bash would expand (`$ENV` is expanded before it is read).
+        for path in ["/home/$USER/s.bash", "/a`b`/s.bash", "/it's/s.bash"] {
+            let inject = ShellInjection { bash_env: path.into(), ..injection() };
+            assert_eq!(shell_injection_env("/bin/bash", &inject, |_| None), Vec::new(), "{path}");
+        }
+        // macOS's own /bin/bash 3.2 is patched never to read $ENV.
+        let apple = injected("/bin/bash", &[]);
+        assert_eq!(apple.is_empty(), cfg!(target_os = "macos"), "{apple:?}");
+        assert!(!injected("/opt/homebrew/bin/bash", &[]).is_empty(), "a bash of the user's own is injected");
+    }
+
+    #[test]
+    fn fish_is_injected_through_xdg_data_dirs_keeping_the_users() {
+        let ours = "/run/user/1000/jetty-shell-1";
+        assert_eq!(
+            injected("/usr/bin/fish", &[]),
+            owned(&[
+                ("XDG_DATA_DIRS", &format!("{ours}:/usr/local/share:/usr/share")),
+                ("JETTY_FISH_XDG_DATA_DIRS", ""),
+            ]),
+            "unset: the XDG default after ours, as fish reads it",
+        );
+        assert_eq!(
+            injected("fish", &[("XDG_DATA_DIRS", "/usr/share/plasma:/usr/share")]),
+            owned(&[
+                ("XDG_DATA_DIRS", &format!("{ours}:/usr/share/plasma:/usr/share")),
+                ("JETTY_FISH_XDG_DATA_DIRS", "/usr/share/plasma:/usr/share"),
+            ]),
+        );
+        let inject = ShellInjection { fish_data_dir: "/a:b".into(), ..injection() };
+        assert_eq!(shell_injection_env("fish", &inject, |_| None), Vec::new(), "a ':' would split our directory");
+    }
+
+    #[test]
+    fn what_injection_saved_is_never_inherited() {
+        // A JeTTY started from a shell whose injection did not finish (zsh
+        // reading another ZDOTDIR from /etc/zshenv) must not pass it on.
+        let vars = uninherited_env();
+        for var in ["JETTY_ZSH_ZDOTDIR", "JETTY_BASH_ENV", "JETTY_BASH_UNEXPORT", "JETTY_FISH_XDG_DATA_DIRS"] {
+            assert!(vars.contains(&var), "{var}");
+        }
     }
 
     #[test]

@@ -173,6 +173,11 @@ pub struct Config {
     /// your login shell is bash but you live in another shell. Config-only.
     #[serde(default = "default_shell")]
     pub shell: String,
+    /// Shell integration with no line in your rc file: `"auto"` (default) has
+    /// the zsh, bash or fish a tab starts load JeTTY's snippet itself; `"off"`
+    /// leaves it to the rc line. See [`ShellIntegration`]. Config-only.
+    #[serde(default)]
+    pub shell_integration: ShellIntegration,
     /// The editor a Ctrl+clicked file name (`src/main.rs:3:5`) opens in: a
     /// command with `{file}`, `{line}` and `{col}` in it —
     /// `"nvim +{line} {file}"`, `"code --goto {file}:{line}:{col}"` — split
@@ -714,6 +719,52 @@ impl Serialize for SummonMonitor {
 impl<'de> Deserialize<'de> for SummonMonitor {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Ok(SummonMonitor::parse(&String::deserialize(d)?))
+    }
+}
+
+/// Whether a tab's shell loads JeTTY's shell-integration snippet with no line
+/// in the user's rc file (config key `shell_integration`):
+/// * `"auto"` (default) — the zsh, bash or fish JeTTY starts loads it, after
+///   the user's own startup files, which run as they would have
+///   (`crate::shell_integration`); it stands down where an rc line loaded it
+///   already, or powerlevel10k emits the marks itself;
+/// * `"off"` — only an rc line loads it.
+///
+/// Read when a tab starts. Unknown values read as `"auto"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShellIntegration {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl ShellIntegration {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellIntegration::Auto => "auto",
+            ShellIntegration::Off => "off",
+        }
+    }
+
+    /// Lenient parse (case-insensitive); anything unknown is the default.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => ShellIntegration::Off,
+            _ => ShellIntegration::Auto,
+        }
+    }
+}
+
+impl Serialize for ShellIntegration {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ShellIntegration {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(ShellIntegration::parse(&String::deserialize(d)?))
     }
 }
 
@@ -1280,6 +1331,7 @@ impl Default for Config {
             launch_at_login: default_launch_at_login(),
             summon_hotkey: default_summon_hotkey(),
             shell: default_shell(),
+            shell_integration: ShellIntegration::default(),
             editor: String::new(),
             editor_in_tab: default_editor_in_tab(),
             tab_bar_position: default_tab_bar_position(),
@@ -2743,6 +2795,7 @@ mod tests {
             launch_at_login: false,
             summon_hotkey: "F12".to_string(),
             shell: "/usr/bin/zsh".to_string(),
+            shell_integration: ShellIntegration::Off,
             editor: "code --goto {file}:{line}:{col}".to_string(),
             editor_in_tab: false,
             tab_bar_position: "bottom".to_string(),
@@ -2838,6 +2891,7 @@ mod tests {
             launch_at_login: true,
             summon_hotkey: "F9".to_string(),
             shell: String::new(),
+            shell_integration: ShellIntegration::Auto,
             editor: String::new(),
             editor_in_tab: true,
             tab_bar_position: "bottom".to_string(),
@@ -3084,6 +3138,30 @@ corner_radius = 8.0
             let c = Config { scrollbar: m, ..Config::default() };
             let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
             assert_eq!(back.scrollbar, m);
+        }
+    }
+
+    #[test]
+    fn shell_integration_parses_leniently_and_round_trips() {
+        let parse = |s: &str| Config::parse_with_base(s, &Config::default(), "using the default").unwrap();
+        assert_eq!(Config::default().shell_integration, ShellIntegration::Auto, "no rc line needed");
+        for (src, want) in [
+            ("shell_integration = \"auto\"", ShellIntegration::Auto),
+            ("shell_integration = \"off\"", ShellIntegration::Off),
+            ("shell_integration = \" OFF \"", ShellIntegration::Off),
+        ] {
+            let (cfg, warnings) = parse(src);
+            assert_eq!(cfg.shell_integration, want, "{src}");
+            assert!(warnings.is_empty(), "{src}: {warnings:?}");
+        }
+        // A typo reads as the default and says what was meant.
+        let (cfg, warnings) = parse("shell_integration = \"of\"\n");
+        assert_eq!(cfg.shell_integration, ShellIntegration::Auto);
+        assert!(warnings.len() == 1 && warnings[0].contains("did you mean `off`?"), "{warnings:?}");
+        for m in [ShellIntegration::Auto, ShellIntegration::Off] {
+            let text = toml::to_string(&Config { shell_integration: m, ..Config::default() }).unwrap();
+            assert!(text.contains(&format!("shell_integration = \"{}\"", m.as_str())), "{text}");
+            assert_eq!(toml::from_str::<Config>(&text).unwrap().shell_integration, m);
         }
     }
 

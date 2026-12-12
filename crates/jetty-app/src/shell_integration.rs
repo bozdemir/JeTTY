@@ -1,9 +1,17 @@
-//! OSC 133 shell-integration snippets: written for each run as files the
-//! user's rc line sources (`jetty.zsh`, `jetty.bash`, `jetty.fish` in
-//! `$JETTY_SHELL_INTEGRATION_DIR` — see [`shell_env`]), and printed by
+//! OSC 133 shell-integration snippets: written for each run as files
+//! (`jetty.zsh`, `jetty.bash`, `jetty.fish` in `$JETTY_SHELL_INTEGRATION_DIR` —
+//! see [`shell_env`]), and printed by
 //! `jetty --print-shell-integration <zsh|bash|fish>`.
 //!
-//! JeTTY NEVER edits the user's dotfiles. The user opts in with ONE guarded line
+//! JeTTY NEVER edits the user's dotfiles. With `shell_integration = "auto"`
+//! (the default) the shell a tab starts — zsh, bash or fish — loads its snippet
+//! with no rc line, the way kitty and Ghostty do it: through a door its startup
+//! leaves open ([`ZSH_ENV`], [`BASH_STARTUP`], [`FISH_VENDOR`];
+//! `jetty_core::shell_injection_env`). The user's startup files run as they
+//! would have, the snippet after them, and each variable JeTTY set for it is
+//! put back inside the shell. The snippet loads once: an rc line that loaded
+//! it already, or powerlevel10k emitting the marks itself, makes it stand
+//! down. Or the user opts in with ONE guarded line
 //! they add themselves ([`ZSH_LINE`], [`BASH_LINE`], [`FISH_LINE`] — shown by
 //! `--help`, the README and at the top of each snippet), which sources the
 //! snippet ONLY under JeTTY and produces no output in other terminals or when
@@ -23,6 +31,8 @@
 //! `$JETTY`/`$TERM_PROGRAM` may be stale inside it.
 
 use std::path::{Path, PathBuf};
+
+use jetty_core::ShellInjection;
 
 /// The rc-file line that opts zsh in (end of `~/.zshrc`; see the module doc).
 pub const ZSH_LINE: &str =
@@ -47,6 +57,8 @@ pub const FISH_LINE: &str =
 /// FIRST line of precmd (zsh hands every precmd hook the command's status), and
 /// a `zle-line-init` hook (zsh ≥ 5.3, chained via `add-zle-hook-widget`) marks
 /// the input line with `B` once per prompt. Safe under `setopt nounset`.
+/// Loaded once (`_jetty_zsh_loaded`): the rc line and `shell_integration =
+/// "auto"` may both source it.
 pub const ZSH: &str = r#"# JeTTY zsh shell integration — OSC 133 semantic prompts.
 # (prompt marks + failed-command markers + Ctrl+Shift+Z/X prompt jump)
 #
@@ -57,7 +69,8 @@ pub const ZSH: &str = r#"# JeTTY zsh shell integration — OSC 133 semantic prom
 # this turns them on (POWERLEVEL9K_TERM_SHELL_INTEGRATION=true) unless your
 # ~/.p10k.zsh sets that option, and installs no hooks. No output either way:
 # instant-prompt safe. On plain zsh the hooks below are used.
-if [[ -o interactive && -n "${JETTY-}" ]]; then
+if [[ -o interactive && -n "${JETTY-}" && -z "${_jetty_zsh_loaded-}" ]]; then
+  typeset -g _jetty_zsh_loaded=1   # the rc line and shell_integration = "auto" load it once
   if (( ${+functions[p10k]} )) || [[ -n "${POWERLEVEL9K_MODE:-}${POWERLEVEL9K_TERM_SHELL_INTEGRATION:-}" ]]; then
     (( ${+POWERLEVEL9K_TERM_SHELL_INTEGRATION} )) || typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
   else
@@ -175,6 +188,122 @@ if status is-interactive; and set -q JETTY
 end
 "#;
 
+/// zsh, `shell_integration = "auto"`: the `.zshenv` of the `ZDOTDIR` JeTTY
+/// starts zsh with (kitty's and Ghostty's way). It puts the user's `ZDOTDIR`
+/// back (`$JETTY_ZSH_ZDOTDIR`), or unsets it, so zsh reads every other startup
+/// file from where it would have and nothing zsh starts sees ours; sources the
+/// user's own `.zshenv`; and in an interactive shell loads `jetty.zsh` at the
+/// first prompt — after `.zshrc`, so powerlevel10k's instant prompt and
+/// oh-my-zsh run first, unchanged — unless the rc line loaded it already.
+/// Hooks the snippet adds then run from the next prompt, so it marks this one
+/// itself. Quoted like kitty's: an alias from `/etc/zshenv` can't change it.
+pub const ZSH_ENV: &str = r#"# JeTTY: zsh shell integration with no line in your rc file
+# (shell_integration = "auto"; "off" in JeTTY's config.toml turns it off).
+if [[ -n "${JETTY_ZSH_ZDOTDIR+X}" ]]; then
+  'builtin' 'export' ZDOTDIR="$JETTY_ZSH_ZDOTDIR"
+  'builtin' 'unset' 'JETTY_ZSH_ZDOTDIR'
+else
+  'builtin' 'unset' 'ZDOTDIR'
+fi
+{
+  # zsh reads $ZDOTDIR/.zshenv, else ~/.zshenv, when it is readable.
+  'builtin' 'typeset' _jetty_file=${ZDOTDIR-$HOME}"/.zshenv"
+  [[ ! -r "$_jetty_file" ]] || 'builtin' 'source' '--' "$_jetty_file"
+} always {
+  if [[ -o 'interactive' ]]; then
+    # jetty.zsh, beside this directory.
+    'builtin' 'typeset' -g _jetty_zsh_file="${${(%):-%x}:A:h:h}/jetty.zsh"
+    _jetty_zsh_load() {
+      precmd_functions=(${precmd_functions:#_jetty_zsh_load})
+      'builtin' 'unfunction' '_jetty_zsh_load'
+      # Loaded by the rc line already: its hooks mark this prompt.
+      if (( ! ${+_jetty_zsh_loaded} && ! ${precmd_functions[(I)_jetty_precmd]} )) && [[ -r "$_jetty_zsh_file" ]]; then
+        'builtin' 'source' '--' "$_jetty_zsh_file"
+        (( ! ${+functions[_jetty_precmd]} )) || _jetty_precmd
+      fi
+      'builtin' 'unset' '_jetty_zsh_file'
+    }
+    'builtin' 'typeset' -ga precmd_functions
+    precmd_functions+=(_jetty_zsh_load)
+  fi
+  'builtin' 'unset' '_jetty_file'
+}
+"#;
+
+/// bash, `shell_integration = "auto"`: the `$ENV` file of the POSIX-mode bash
+/// JeTTY starts (`POSIXLY_CORRECT`; Ghostty's and kitty's way), which reads it
+/// instead of any startup file. It leaves POSIX mode and puts back what JeTTY
+/// set — `ENV` (`$JETTY_BASH_ENV`), and the defaults POSIX mode would have
+/// changed, exported for it (`$JETTY_BASH_UNEXPORT`) — then reads the startup
+/// files bash would have: for a login shell `/etc/profile` and the first of
+/// `~/.bash_profile`, `~/.bash_login`, `~/.profile`; else the system bashrc
+/// and `~/.bashrc`. Then `jetty.bash`, which stands down when the rc line
+/// loaded it. bash can't be asked which system bashrc it was built with: the
+/// first there of the distributions' three (Fedora's, sourced by its
+/// `~/.bashrc` too, guards against a second time).
+pub const BASH_STARTUP: &str = r#"# JeTTY: bash shell integration with no line in your rc file
+# (shell_integration = "auto"; "off" in JeTTY's config.toml turns it off).
+builtin unset POSIXLY_CORRECT ENV
+if [[ -n "${JETTY_BASH_ENV+x}" ]]; then builtin export ENV="$JETTY_BASH_ENV"; builtin unset JETTY_BASH_ENV; fi
+builtin set +o posix
+builtin shopt -u inherit_errexit 2>/dev/null   # set by POSIX mode, not cleared by leaving it
+if [[ -n "${JETTY_BASH_UNEXPORT-}" ]]; then builtin export -n $JETTY_BASH_UNEXPORT; builtin unset JETTY_BASH_UNEXPORT; fi
+if builtin shopt -q login_shell; then
+  [[ -r /etc/profile ]] && builtin source /etc/profile
+  for _jetty_rc in ~/.bash_profile ~/.bash_login ~/.profile; do
+    [[ -r "$_jetty_rc" ]] && { builtin source "$_jetty_rc"; break; }
+  done
+else
+  # Debian, Ubuntu, Arch, openSUSE; Gentoo, Void, Alpine; NixOS, Fedora.
+  for _jetty_rc in /etc/bash.bashrc /etc/bash/bashrc /etc/bashrc; do
+    [[ -r "$_jetty_rc" ]] && { builtin source "$_jetty_rc"; break; }
+  done
+  [[ -r ~/.bashrc ]] && builtin source ~/.bashrc
+fi
+builtin unset _jetty_rc
+[[ -r "${JETTY_SHELL_INTEGRATION_DIR-}/jetty.bash" ]] && builtin source "$JETTY_SHELL_INTEGRATION_DIR/jetty.bash"
+"#;
+
+/// fish, `shell_integration = "auto"`: a `vendor_conf.d` file in the data
+/// directory JeTTY put first in `XDG_DATA_DIRS` (kitty's and Ghostty's way),
+/// which fish sources after the user's `conf.d` and before `config.fish`. It
+/// puts `XDG_DATA_DIRS` back (`$JETTY_FISH_XDG_DATA_DIRS`; unset when it was)
+/// and sources `jetty.fish` — which adds nothing where fish 4 marks its
+/// prompts itself, and which the rc line may source again (its handlers are
+/// replaced, not doubled).
+pub const FISH_VENDOR: &str = r#"# JeTTY: fish shell integration with no line in your config.fish
+# (shell_integration = "auto"; "off" in JeTTY's config.toml turns it off).
+if set -q JETTY_FISH_XDG_DATA_DIRS
+    if test -n "$JETTY_FISH_XDG_DATA_DIRS"
+        set -gx XDG_DATA_DIRS "$JETTY_FISH_XDG_DATA_DIRS"
+    else
+        set -e XDG_DATA_DIRS
+    end
+    set -e JETTY_FISH_XDG_DATA_DIRS
+end
+test -r "$JETTY_SHELL_INTEGRATION_DIR/jetty.fish"; and source "$JETTY_SHELL_INTEGRATION_DIR/jetty.fish"
+"#;
+
+/// Every file of a run's snippet directory: its path in it, and its text.
+const FILES: [(&str, &str); 6] = [
+    ("jetty.zsh", ZSH),
+    ("jetty.bash", BASH),
+    ("jetty.fish", FISH),
+    ("zsh/.zshenv", ZSH_ENV),
+    ("bash/startup.bash", BASH_STARTUP),
+    ("fish/vendor_conf.d/jetty-shell-integration.fish", FISH_VENDOR),
+];
+
+/// Where the shells find [`ZSH_ENV`], [`BASH_STARTUP`] and [`FISH_VENDOR`] in
+/// a snippet directory ([`FILES`]).
+fn injection_in(dir: &Path) -> ShellInjection {
+    ShellInjection {
+        zdotdir: dir.join("zsh"),
+        bash_env: dir.join("bash/startup.bash"),
+        fish_data_dir: dir.to_path_buf(),
+    }
+}
+
 /// Emit the snippet for a shell name, or `None` for an unknown shell.
 pub fn snippet_for(shell: &str) -> Option<&'static str> {
     match shell {
@@ -188,28 +317,29 @@ pub fn snippet_for(shell: &str) -> Option<&'static str> {
 /// The variable naming the directory of this run's snippets ([`shell_env`]).
 const DIR_VAR: &str = "JETTY_SHELL_INTEGRATION_DIR";
 
-/// What every JeTTY shell needs for its opt-in line: `$JETTY_SHELL_INTEGRATION_DIR`,
-/// naming this run's snippets — written now unless they are there already
-/// ([`install_in`]), so one that went missing comes back with the next tab.
-/// Under `$XDG_RUNTIME_DIR` (a per-user tmpfs) when it is ours and private, as
-/// for the IPC socket (`crate::session_runtime_dir`), else the `jetty` dir of
-/// the user's cache (macOS) — never the shared temp dir. Empty when they could
-/// not be written: the line then does nothing.
-pub fn shell_env() -> Vec<(String, String)> {
+/// What every JeTTY shell needs: `$JETTY_SHELL_INTEGRATION_DIR`, naming this
+/// run's snippets — written now unless they are there already ([`install_in`]),
+/// so one that went missing comes back with the next tab — and, with
+/// `shell_integration = "auto"` (`auto`), where the shell finds them to load
+/// its own with no rc line. Under `$XDG_RUNTIME_DIR` (a per-user tmpfs) when it
+/// is ours and private, as for the IPC socket (`crate::session_runtime_dir`),
+/// else the `jetty` dir of the user's cache (macOS) — never the shared temp
+/// dir. Nothing when they could not be written: the line then does nothing,
+/// and no shell is injected.
+pub fn shell_env(auto: bool) -> (Vec<(String, String)>, Option<ShellInjection>) {
     let root = crate::session_runtime_dir(std::env::var_os("XDG_RUNTIME_DIR")).or_else(|| {
         use std::os::unix::fs::DirBuilderExt;
         let dir = dirs::cache_dir()?.join("jetty");
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
         Some(dir)
     });
-    root.and_then(|root| install_in(&root))
-        .and_then(|dir| dir.to_str().map(str::to_string))
-        .map(|dir| vec![(DIR_VAR.to_string(), dir)])
-        .unwrap_or_default()
+    let Some(dir) = root.and_then(|root| install_in(&root)) else { return (Vec::new(), None) };
+    let Some(name) = dir.to_str() else { return (Vec::new(), None) };
+    (vec![(DIR_VAR.to_string(), name.to_string())], auto.then(|| injection_in(&dir)))
 }
 
-/// Write the three snippets into `<root>/jetty-shell-<id>/` (0700) unless they
-/// are there, and return that directory. `<id>` hashes their content, so two
+/// Write the snippets ([`FILES`]) into `<root>/jetty-shell-<id>/` (0700) unless
+/// they are there, and return that directory. `<id>` hashes their content, so two
 /// JeTTYs at once (another config dir, another version) never source each
 /// other's. `None` when `root` or that directory is not ours or is writable by
 /// other users — a snippet planted there would run in every shell — or a file
@@ -228,8 +358,7 @@ fn install_in(root: &Path) -> Option<PathBuf> {
     if !std::fs::metadata(root).is_ok_and(ours) {
         return None;
     }
-    let files = [("jetty.zsh", ZSH), ("jetty.bash", BASH), ("jetty.fish", FISH)];
-    let id = files
+    let id = FILES
         .iter()
         .flat_map(|(_, text)| text.bytes().chain([0]))
         .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
@@ -243,19 +372,24 @@ fn install_in(root: &Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(&dir).is_ok_and(ours) {
         return None;
     }
-    if files.iter().all(|(name, _)| dir.join(name).is_file()) {
+    if FILES.iter().all(|(name, _)| dir.join(name).is_file()) {
         return Some(dir);
     }
-    for (name, text) in files {
-        let tmp = dir.join(format!(".{name}.{}.{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
+    for (name, text) in FILES {
+        let path = dir.join(name);
+        let file = path.file_name()?.to_string_lossy();
+        let n = TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{file}.{}.{n}", std::process::id()));
+        // Its folder (`zsh/`, `fish/vendor_conf.d/`), inside ours.
+        let written = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent()?)
+            .and_then(|()| {
+                std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+            })
             .and_then(|mut f| f.write_all(text.as_bytes()))
-            .and_then(|()| std::fs::rename(&tmp, dir.join(name)));
+            .and_then(|()| std::fs::rename(&tmp, &path));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
             return None;
@@ -318,7 +452,7 @@ mod tests {
     /// at most). `None` when none of `shells` is installed.
     #[cfg(unix)]
     fn run_snippet_in_pty(shells: &[&str], args: &[&str], term: &str, snippet: &str, script: &str) -> Option<String> {
-        run_in_pty(shells, args, term, snippet, script, true, &[])
+        run_in_pty(shells, args, term, snippet, script, Load::Typed, &[])
     }
 
     /// [`run_snippet_in_pty`], but the snippet is the scratch HOME's rc file
@@ -326,7 +460,26 @@ mod tests {
     /// as in real use — so `args` must not suppress rc files.
     #[cfg(unix)]
     fn run_rc_in_pty(shells: &[&str], args: &[&str], term: &str, snippet: &str, script: &str) -> Option<String> {
-        run_in_pty(shells, args, term, snippet, script, false, &[])
+        run_in_pty(shells, args, term, snippet, script, Load::Rc, &[])
+    }
+
+    /// [`run_rc_in_pty`], the shell started as `shell_integration = "auto"`
+    /// starts it: this run's snippets installed in the scratch dir, and the
+    /// variables `jetty_core::shell_injection_env` gives that shell.
+    #[cfg(unix)]
+    fn run_injected_in_pty(shells: &[&str], args: &[&str], term: &str, rc: &str, script: &str) -> Option<String> {
+        run_in_pty(shells, args, term, rc, script, Load::Injected, &[])
+    }
+
+    /// How [`run_in_pty`] loads its snippet.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Load {
+        /// Typed, `source <snippet>`, as the first command.
+        Typed,
+        /// It is the rc file.
+        Rc,
+        /// It is the rc file, and JeTTY's snippet is injected.
+        Injected,
     }
 
     /// `env` is exported to the shell on top of the scratch environment.
@@ -337,7 +490,7 @@ mod tests {
         term: &str,
         snippet: &str,
         script: &str,
-        typed: bool,
+        load: Load,
         env: &[(&str, &str)],
     ) -> Option<String> {
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -352,7 +505,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("snippet");
         std::fs::write(&path, snippet).unwrap();
-        if !typed {
+        if load != Load::Typed {
             std::fs::write(dir.join(".bashrc"), snippet).unwrap();
             std::fs::write(dir.join(".zshrc"), snippet).unwrap();
         }
@@ -365,13 +518,29 @@ mod tests {
         cmd.env_clear();
         cmd.env("HOME", &dir);
         cmd.env("ZDOTDIR", &dir);
-        cmd.env("HISTFILE", "/dev/null");
+        // A bash started from an rc file keeps its history in the scratch
+        // HOME, as bash would (the injected one must pick the same file).
+        if load == Load::Typed {
+            cmd.env("HISTFILE", "/dev/null");
+        }
         cmd.env("PATH", "/usr/bin:/bin");
         cmd.env("TERM", term);
         cmd.env("JETTY", "test");
         cmd.env("PS1", "$ ");
         for (key, value) in env {
             cmd.env(key, value);
+        }
+        if load == Load::Injected {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(dir.join("run")).unwrap();
+            let snippets = install_in(&dir.join("run")).expect("installed");
+            cmd.env(DIR_VAR, &snippets);
+            let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str()).map(str::to_string);
+            let vars = jetty_core::shell_injection_env(shell, &injection_in(&snippets), get);
+            assert!(!vars.is_empty(), "{shell} is injected");
+            for (key, value) in vars {
+                cmd.env(key, value);
+            }
         }
         cmd.cwd(&dir);
         let mut child = pair.slave.spawn_command(cmd).expect("spawn shell");
@@ -387,7 +556,8 @@ mod tests {
             }
         });
         let mut writer = pair.master.take_writer().unwrap();
-        let input = if typed { format!("source '{}'\n{script}", path.display()) } else { script.to_string() };
+        let input =
+            if load == Load::Typed { format!("source '{}'\n{script}", path.display()) } else { script.to_string() };
         writer.write_all(input.as_bytes()).unwrap();
         writer.flush().unwrap();
 
@@ -649,15 +819,29 @@ mod tests {
         let dir = install_in(&root).expect("installed");
         assert!(dir.starts_with(&root));
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700, "only we can read or replace them");
-        for (name, text) in [("jetty.zsh", ZSH), ("jetty.bash", BASH), ("jetty.fish", FISH)] {
+        for (name, text) in FILES {
             assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text, "{name}");
         }
+        for sub in ["zsh", "bash", "fish", "fish/vendor_conf.d"] {
+            assert_eq!(std::fs::metadata(dir.join(sub)).unwrap().mode() & 0o777, 0o700, "{sub}");
+        }
+        // Where the shells look for them.
+        let inject = injection_in(&dir);
+        assert_eq!(std::fs::read_to_string(inject.zdotdir.join(".zshenv")).unwrap(), ZSH_ENV);
+        assert_eq!(std::fs::read_to_string(&inject.bash_env).unwrap(), BASH_STARTUP);
+        let vendor = inject.fish_data_dir.join("fish/vendor_conf.d/jetty-shell-integration.fish");
+        assert_eq!(std::fs::read_to_string(vendor).unwrap(), FISH_VENDOR);
         // The next tab finds them; one that went missing comes back.
         assert_eq!(install_in(&root), Some(dir.clone()));
-        std::fs::remove_file(dir.join("jetty.bash")).unwrap();
-        assert_eq!(install_in(&root), Some(dir.clone()));
+        for gone in ["jetty.bash", "zsh/.zshenv"] {
+            std::fs::remove_file(dir.join(gone)).unwrap();
+            assert_eq!(install_in(&root), Some(dir.clone()));
+        }
         assert_eq!(std::fs::read_to_string(dir.join("jetty.bash")).unwrap(), BASH);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temp file left behind");
+        assert_eq!(std::fs::read_to_string(dir.join("zsh/.zshenv")).unwrap(), ZSH_ENV);
+        let count = |sub: &str| std::fs::read_dir(dir.join(sub)).unwrap().count();
+        let counts = [count(""), count("zsh"), count("bash"), count("fish/vendor_conf.d")];
+        assert_eq!(counts, [6, 1, 1, 1], "no temp file left behind");
         // A root other users can write (a shared temp dir): never — a snippet
         // planted there would run in every shell.
         let shared = private_root("shared");
@@ -693,16 +877,129 @@ mod tests {
         let dir = dir.to_str().unwrap();
         let shells = [(BASHES, &["--noprofile", "-i"][..], "dumb", BASH_LINE), (ZSHES, &["-i"][..], "xterm-256color", ZSH_LINE)];
         for (shells, args, term, line) in shells {
-            let Some(text) = run_in_pty(shells, args, term, line, "false\nexit\n", false, &[(DIR_VAR, dir)]) else {
+            let Some(text) = run_in_pty(shells, args, term, line, "false\nexit\n", Load::Rc, &[(DIR_VAR, dir)]) else {
                 eprintln!("no {line:?} shell — skipped");
                 continue;
             };
             assert!(text.contains("\x1b]133;D;1\x07"), "{line}: the snippet ran:\n{text:?}");
-            let text = run_in_pty(shells, args, term, line, "false\nexit\n", false, &[]).unwrap();
+            let text = run_in_pty(shells, args, term, line, "false\nexit\n", Load::Rc, &[]).unwrap();
             assert!(!text.contains("\x1b]133;"), "{line}: no marks elsewhere:\n{text:?}");
             assert!(!text.contains("jetty."), "{line}: and no error about the file:\n{text:?}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `shell_integration = "auto"`, zsh: the user's `.zshrc` runs first (p10k's
+    /// instant prompt and oh-my-zsh go first, unchanged), every prompt — the
+    /// first too — is marked once, and nothing JeTTY set is left behind: not in
+    /// the shell, not in a zsh it starts.
+    #[cfg(unix)]
+    #[test]
+    fn auto_zsh_runs_zshrc_first_and_marks_every_prompt_once() {
+        let script = concat!(
+            "[[ $ZDOTDIR == $HOME && -z ${JETTY_ZSH_ZDOTDIR+x} && -z ${functions[_jetty_zsh_load]} ]] && print -r -- CLEAN-${:-SHELL}\n",
+            "zsh -c '[[ $ZDOTDIR == $HOME && -z ${JETTY_ZSH_ZDOTDIR+x} ]] && print -r -- CLEAN-${:-NESTED}'\n",
+            "false\n",
+            "exit\n",
+        );
+        let Some(text) = run_injected_in_pty(ZSHES, &["-i"], "xterm-256color", "print -r -- ZSHRC-RAN\n", script) else {
+            eprintln!("no zsh — skipped");
+            return;
+        };
+        assert!(text.contains("CLEAN-SHELL") && text.contains("CLEAN-NESTED"), "{text:?}");
+        let rc = text.find("ZSHRC-RAN").unwrap_or_else(|| panic!(".zshrc ran: {text:?}"));
+        assert!(text.find("\x1b]133;A\x07").is_some_and(|a| rc < a), ".zshrc before the first mark: {text:?}");
+        // A prompt before each of the four lines; `false` alone fails.
+        assert_eq!(text.matches("\x1b]133;A\x07").count(), 4, "{text:?}");
+        assert_eq!(text.matches("\x1b]133;C\x07").count(), 4, "{text:?}");
+        assert_eq!(text.matches("\x1b]133;D;1\x07").count(), 1, "{text:?}");
+        assert_eq!(text.matches("\x1b]133;D;0\x07").count(), 2, "{text:?}");
+    }
+
+    /// The snippet loads once: an rc line that loaded it — this one, or an
+    /// older snippet with no guard (`source <(jetty --print-shell-integration
+    /// zsh)` from an older JeTTY) — keeps its marks, none twice; under
+    /// powerlevel10k it adds none and only switches p10k's own on, unless the
+    /// user chose.
+    #[cfg(unix)]
+    #[test]
+    fn auto_zsh_stands_down_for_the_rc_line_and_powerlevel10k() {
+        let unguarded = ZSH
+            .replace(" && -z \"${_jetty_zsh_loaded-}\"", "")
+            .replace("  typeset -g _jetty_zsh_loaded=1   # the rc line and shell_integration = \"auto\" load it once\n", "");
+        assert!(!unguarded.contains("_jetty_zsh_loaded"), "the older snippet");
+        for rc in [ZSH_LINE, &unguarded] {
+            let Some(text) = run_injected_in_pty(ZSHES, &["-i"], "xterm-256color", rc, "false\nexit\n") else {
+                eprintln!("no zsh — skipped");
+                return;
+            };
+            assert_eq!(text.matches("\x1b]133;A\x07").count(), 2, "{text:?}");
+            assert_eq!(text.matches("\x1b]133;D;1\x07").count(), 1, "{text:?}");
+        }
+        let script = "print -r -- \"OPT=[${POWERLEVEL9K_TERM_SHELL_INTEGRATION-unset}]\"\nexit\n";
+        for (setup, want) in [("", "true"), ("typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=false\n", "false")] {
+            let rc = format!("p10k() {{ :; }}\n{setup}");
+            let text = run_injected_in_pty(ZSHES, &["-i"], "xterm-256color", &rc, script).unwrap();
+            assert!(text.contains(&format!("OPT=[{want}]")), "{setup:?}: {text:?}");
+            assert!(!text.contains("\x1b]133;"), "no marks of ours under p10k: {text:?}");
+        }
+    }
+
+    /// `shell_integration = "auto"`, bash: the startup files bash would have
+    /// read run — `~/.bashrc` for an interactive shell, the profile (and not
+    /// `~/.bashrc`, with no `~/.bash_profile` sourcing it) for a login one —
+    /// then the snippet, once even with the rc line; and nothing JeTTY set is
+    /// left: not POSIX mode, not `ENV`, not in a shell it starts.
+    #[cfg(unix)]
+    #[test]
+    fn auto_bash_reads_the_startup_files_bash_would_have() {
+        let script = concat!(
+            "[[ -z ${POSIXLY_CORRECT+x}${ENV+x}${JETTY_BASH_UNEXPORT+x} ]] && ! shopt -oq posix && echo CLEAN-SHELL${#}\n",
+            "bash -c '[[ -z ${POSIXLY_CORRECT+x}${ENV+x} ]] && echo CLEAN-NESTED${#}'\n",
+            "false\n",
+            "exit\n",
+        );
+        let rc = "echo BASHRC-RAN${#}\n";
+        for (args, bashrc) in [(&["-i"][..], true), (&["-l", "-i"][..], false)] {
+            let Some(text) = run_injected_in_pty(BASHES, args, "dumb", rc, script) else {
+                eprintln!("no bash — skipped");
+                return;
+            };
+            assert_eq!(text.contains("BASHRC-RAN0"), bashrc, "{args:?}:\n{text}");
+            assert!(text.contains("CLEAN-SHELL0") && text.contains("CLEAN-NESTED0"), "{args:?}:\n{text}");
+            assert_eq!(text.matches("\x1b]133;D;1\x07").count(), 1, "{args:?}:\n{text}");
+            assert_eq!(text.matches("\x1b]133;A;redraw=0\x07").count(), 4, "{args:?}:\n{text}");
+        }
+        let text = run_injected_in_pty(BASHES, &["-i"], "dumb", BASH_LINE, "false\nexit\n").unwrap();
+        assert_eq!(text.matches("\x1b]133;D;1\x07").count(), 1, "the rc line loaded it once:\n{text}");
+        assert_eq!(text.matches("\x1b]133;A;redraw=0\x07").count(), 2, "{text}");
+    }
+
+    /// The injected bash is the bash that would have started: the same
+    /// options, and the same variables, exported or not — POSIX mode's own
+    /// defaults for `HISTFILE` and `MAILCHECK` included.
+    #[cfg(unix)]
+    #[test]
+    fn auto_bash_is_the_bash_that_would_have_started() {
+        let script = concat!(
+            "printf 'BEGIN-%s\\n' DUMP; shopt -p; set +o; declare -p HISTFILE MAILCHECK; export -p; printf 'END-%s\\n' DUMP\n",
+            "exit\n",
+        );
+        let dump = |text: &str| {
+            let (_, rest) = text.split_once("BEGIN-DUMP").unwrap_or_else(|| panic!("no dump:\n{text}"));
+            let (dump, _) = rest.split_once("END-DUMP").unwrap_or_else(|| panic!("no dump end:\n{text}"));
+            // The scratch dirs differ by name; JeTTY exports where its snippets are.
+            let lines = dump.lines().filter(|l| !l.contains(DIR_VAR));
+            lines.map(|l| l.replace(|c: char| c.is_ascii_digit(), "")).collect::<Vec<_>>()
+        };
+        let Some(plain) = run_rc_in_pty(BASHES, &["-i"], "dumb", "true\n", script) else {
+            eprintln!("no bash — skipped");
+            return;
+        };
+        let injected = run_injected_in_pty(BASHES, &["-i"], "dumb", "true\n", script).unwrap();
+        let plain = dump(&plain);
+        assert!(plain.iter().any(|l| l.starts_with("declare -i MAILCHECK=")), "{plain:?}");
+        assert_eq!(dump(&injected), plain);
     }
 
     #[test]

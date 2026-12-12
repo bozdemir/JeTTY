@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use jetty_core::PtySession;
+use jetty_core::{PtySession, ShellInjection};
 
 /// The shell every PTY test runs.
 pub const SH: &str = "/bin/sh";
@@ -39,9 +39,21 @@ pub fn hermetic_env() -> Vec<(String, String)> {
 /// `shell` on a fresh 80×24 PTY with [`hermetic_env`] plus `env`, started in
 /// `cwd` (`None`: the scratch home).
 pub fn spawn_shell(shell: &str, cwd: Option<PathBuf>, env: Vec<(String, String)>) -> std::io::Result<PtySession> {
+    spawn_injected(shell, cwd, env, None)
+}
+
+/// [`spawn_shell`], `inject`ing JeTTY's shell integration as
+/// `shell_integration = "auto"` does — the files `inject` names, the test's
+/// own.
+pub fn spawn_injected(
+    shell: &str,
+    cwd: Option<PathBuf>,
+    env: Vec<(String, String)>,
+    inject: Option<ShellInjection>,
+) -> std::io::Result<PtySession> {
     let mut all = hermetic_env();
     all.extend(env);
-    PtySession::spawn_with_env(80, 24, 0, 0, Some(shell.into()), cwd, all, || {})
+    PtySession::spawn_with_env(80, 24, 0, 0, Some(shell.into()), cwd, all, inject, || {})
 }
 
 /// [`SH`] via [`spawn_shell`].
