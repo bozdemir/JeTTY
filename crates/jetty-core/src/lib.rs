@@ -28,7 +28,7 @@ pub use snapshot::{
     GRAPHEME_MAX_MARKS, SHAPE_MASK, VisibleImage,
 };
 pub use terminal::{
-    osc52_load_reply, CommandCompletion, FileTarget, LinkHit, NoOutput, Osc52Target, OutputOf, OutputRange, Progress,
+    osc52_load_reply, CommandCompletion, LinkHit, NoOutput, Osc52Target, OutputOf, OutputRange, Progress,
     ProgressState, Terminal, ViewSpot, OSC52_MAX_BYTES, SEARCH_MAX_MATCHES, SEARCH_MAX_QUERY, WIDE_SPACER,
 };
 pub use theme::Theme;

@@ -51,6 +51,9 @@ pub enum AppEvent {
     /// The backdrop image decode (worker thread) finished: its request
     /// generation and the decoded image or a short reason it failed.
     BackdropImage(u64, Result<Arc<jetty_render::backdrop_image::DecodedImage>, String>),
+    /// A Ctrl+clicked (or hinted) file name was looked up off the UI thread
+    /// (`editor::look_up`) for the window it was clicked in: what was found.
+    FileFound(WindowId, crate::editor::Found),
 }
 
 /// Window-summon reveal effect, selectable in Settings and persisted in config.
@@ -2050,26 +2053,46 @@ fn link_modifier_held(m: &winit::keyboard::ModifiersState) -> bool {
 /// The target to preview for a Ctrl+hovered link: an OSC 8 hyperlink whose
 /// text is not its target (`LinkHit::hidden_target`) shows where a click would
 /// really go — host first, nothing that reorders or hides text
-/// ([`jetty_core::untrusted::link_preview`]); a file name, the file it opens
-/// (found from the shell's directory: `~/proj/src/main.rs:3:5` —
-/// [`crate::editor::preview`]). `None` without the link modifier, or for a
-/// link that shows its own address (a plain-text URL).
+/// ([`jetty_core::untrusted::link_preview`]). `None` without the link
+/// modifier, or for a link that shows its own address (a plain-text URL, a
+/// file name).
 fn link_target_preview(m: &winit::keyboard::ModifiersState, hover: Option<&jetty_core::LinkHit>) -> Option<String> {
-    let hit = hover.filter(|_| link_modifier_held(m))?;
-    match &hit.file {
-        Some(file) => Some(crate::editor::preview(file, crate::tabmeta::home_dir())),
-        None => hit.hidden_target.then(|| jetty_core::untrusted::link_preview(&hit.uri)),
-    }
+    hover
+        .filter(|h| h.hidden_target && link_modifier_held(m))
+        .map(|h| jetty_core::untrusted::link_preview(&h.uri))
 }
 
-/// The file a left click with modifiers `m` opens: the one the window's
-/// Ctrl+`hover` found under the pointer — what its underline shows. Shift
-/// still forces a selection, as on a URL (a URL is `gridmouse::press`'s).
-fn clicked_file(m: &winit::keyboard::ModifiersState, hover: Option<&jetty_core::LinkHit>) -> Option<jetty_core::FileTarget> {
+/// The file name a left click with modifiers `m` opens: the one the window's
+/// Ctrl+`hover` underlines under the pointer. Shift still forces a
+/// selection, as on a URL (a URL is `gridmouse::press`'s).
+fn clicked_file_name(m: &winit::keyboard::ModifiersState, hover: Option<&jetty_core::LinkHit>) -> Option<String> {
     if !link_modifier_held(m) || m.shift_key() {
         return None;
     }
-    hover?.file.clone()
+    hover.filter(|h| h.file_name).map(|h| h.uri.clone())
+}
+
+/// The link at viewport cell `(line, col)` of `term` for a Ctrl+hover: a URL
+/// or an OSC 8 hyperlink, else a file name by its shape — no look at the disk
+/// (a click looks it up, off the UI thread: `App::open_file_name`). Runs on
+/// a hovered-cell change and under new output while a link is hovered, never
+/// per frame.
+fn hover_link(term: &Terminal, line: usize, col: usize) -> Option<jetty_core::LinkHit> {
+    term.link_at(line, col).or_else(|| term.path_at(line, col))
+}
+
+/// JeTTY's own environment variable `key` (`$VISUAL`, `$EDITOR`).
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// The window `id`'s surface: the main window, a detached one — the main
+/// window when it is gone.
+fn surface_of(main: Option<&Window>, detached: &[crate::detached::DetachedWindow], id: WindowId) -> Surface {
+    match detached.iter().position(|d| d.window.id() == id) {
+        Some(p) if main.is_none_or(|w| w.id() != id) => Surface::Detached(p),
+        _ => Surface::Main,
+    }
 }
 
 /// Write bytes produced for a tab's program (mouse reports, wheel arrows) to
@@ -6236,7 +6259,7 @@ impl App {
     /// the typed prefix (matched against the BASE ASCII letter, independent of
     /// Alt/compose — BLOCKING 5); an exact label match COPIES the token (default)
     /// or, for a URL or a file path with Alt held at completion, OPENS it — a
-    /// path in the editor (`open_hinted_file`). Esc cancels;
+    /// path in the editor (`open_file_name`). Esc cancels;
     /// Backspace pops; every other key — a Ctrl / Cmd chord included — is
     /// swallowed.
     fn hint_mode_key(
@@ -6297,7 +6320,7 @@ impl App {
                 self.exit_hint_mode(s);
                 match tok.kind {
                     TokenKind::Url if open => self.open_link(s, &tok.text),
-                    TokenKind::Path if open => self.open_hinted_file(s, &tok.text),
+                    TokenKind::Path if open => self.open_file_name(s, tok.text),
                     _ => crate::clipboard::set(&tok.text),
                 }
             }
@@ -8719,7 +8742,7 @@ impl App {
             return;
         }
         let was_some = self.link_hover.is_some();
-        self.link_hover = Self::hover_link(self.active_tab(), line, col, self.link_hover.as_ref());
+        self.link_hover = hover_link(&self.active_tab().terminal, line, col);
         self.link_hover_cell = Some((line, col));
         if let Some(win) = &self.window {
             if was_some != self.link_hover.is_some() {
@@ -8787,7 +8810,7 @@ impl App {
             return;
         }
         let was_some = dw.link_hover.is_some();
-        dw.link_hover = Self::hover_link(&dw.tab, line, col, dw.link_hover.as_ref());
+        dw.link_hover = hover_link(&dw.tab.terminal, line, col);
         dw.link_hover_cell = Some((line, col));
         if was_some != dw.link_hover.is_some() {
             dw.window.set_cursor(
@@ -8825,73 +8848,51 @@ impl App {
         }
     }
 
-    /// The link at viewport cell `(line, col)` of `tab` for a Ctrl+hover: a
-    /// URL or an OSC 8 hyperlink, else a file name that names an existing
-    /// local file — looked for from the shell's directory, read without a
-    /// stat as the smart titles read it; the one stat is the file's
-    /// (`editor::resolve`). `prev` is the link hovered so far: the same name
-    /// again (the pointer moved along it, output moved it) keeps its file,
-    /// with no new look at the disk. Runs on a hovered-cell change, never per
-    /// frame.
-    fn hover_link(
-        tab: &Tab,
-        line: usize,
-        col: usize,
-        prev: Option<&jetty_core::LinkHit>,
-    ) -> Option<jetty_core::LinkHit> {
-        if let Some(hit) = tab.terminal.link_at(line, col) {
-            return Some(hit);
-        }
-        let mut hit = tab.terminal.path_at(line, col)?;
-        hit.file = match prev.filter(|p| p.uri == hit.uri).and_then(|p| p.file.clone()) {
-            Some(file) => Some(file),
-            None => {
-                let cwd = tab.pty.title_cwd();
-                Some(crate::editor::resolve(&hit.uri, cwd.as_deref(), crate::tabmeta::home_dir())?)
-            }
-        };
-        Some(hit)
-    }
-
-    /// Open a hinted file name (hint mode's Alt) in window `s`: in the editor
-    /// when it names an existing local file, looked for from the tab's
-    /// directory; a pill says so when it doesn't.
-    fn open_hinted_file(&mut self, s: Surface, text: &str) {
-        let cwd = match s {
-            Surface::Main => self.tabs.get(self.active).and_then(|t| t.pty.title_cwd()),
-            Surface::Detached(p) => self.detached.get(p).and_then(|d| d.tab.pty.title_cwd()),
-        };
-        match crate::editor::resolve(text, cwd.as_deref(), crate::tabmeta::home_dir()) {
-            Some(file) => self.open_file(s, file),
-            None => self.surface_pill(s, "Not opened: no such file here"),
-        }
-    }
-
-    /// Open `file` — a Ctrl+clicked or hinted file name in window `s` — as
-    /// `editor` / `editor_in_tab` say (`editor::plan`): in a new, active tab
-    /// of the main window started in the source tab's directory (a terminal
-    /// editor; from a detached window a pill says where it went), on its own
-    /// (a GUI editor, started like the opener: clean environment, the click's
-    /// activation token), or shown by the platform opener — never one that
-    /// would run it. A broken command or a refusal says why in a pill.
-    fn open_file(&mut self, s: Surface, file: jetty_core::FileTarget) {
-        use crate::editor::Launch;
-        let (cwd, window) = match s {
-            Surface::Main => (self.tabs.get(self.active).and_then(|t| t.pty.cwd()), self.window.as_deref()),
+    /// Open the file name `text` — Ctrl+clicked or hinted in window `s` — in
+    /// the editor: once one is set (else a pill says how to set one), the
+    /// name is looked up off the UI thread from the tab's directory (read
+    /// without a stat), and `AppEvent::FileFound` opens what was found
+    /// ([`App::file_found`]).
+    fn open_file_name(&mut self, s: Surface, text: String) {
+        let (window, cwd) = match s {
+            Surface::Main => (self.window.as_ref().map(|w| w.id()), self.tabs.get(self.active).and_then(|t| t.pty.title_cwd())),
             Surface::Detached(p) => match self.detached.get(p) {
-                Some(d) => (d.tab.pty.cwd(), Some(&*d.window)),
+                Some(d) => (Some(d.window.id()), d.tab.pty.title_cwd()),
                 None => return,
             },
         };
         let Some(window) = window else { return };
-        let id = window.id();
-        match crate::editor::plan(&self.editor, self.editor_in_tab, |k| std::env::var(k).ok(), &file) {
-            Ok(Launch::Detached(argv)) => self.opener.launch(window, argv, cwd),
-            Ok(Launch::Opener) => match crate::editor::opener_refusal(&file.path) {
-                None => self.opener.open_file(window, &file.path),
-                Some(msg) => self.show_pill(msg.to_string(), Some(id)),
-            },
-            Ok(Launch::Tab(argv)) => {
+        if let Err(msg) = crate::editor::editor_command(&self.editor, self.editor_in_tab, env_var) {
+            self.show_pill(msg, Some(window));
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let home = crate::tabmeta::home_dir().map(std::path::Path::to_path_buf);
+        crate::editor::look_up(text, cwd, home, move |found| {
+            let _ = proxy.send_event(AppEvent::FileFound(window, found));
+        });
+    }
+
+    /// A clicked file name was looked up for window `id`: open the file as
+    /// `editor` / `editor_in_tab` say — in a new, active tab of the main
+    /// window started in the source tab's directory (a terminal editor; from
+    /// a detached window a pill says where it went), or on its own (a GUI
+    /// editor, started like the opener: clean environment, the click's
+    /// activation token). A miss, or a broken command, says why in a pill.
+    fn file_found(&mut self, id: WindowId, found: crate::editor::Found) {
+        use crate::editor::Launch;
+        let s = surface_of(self.window.as_deref(), &self.detached, id);
+        let command = crate::editor::editor_command(&self.editor, self.editor_in_tab, env_var);
+        let (file, cwd) = match found {
+            Ok(found) => found,
+            Err(miss) => return self.show_pill(miss.message().to_string(), Some(id)),
+        };
+        let command = match command {
+            Ok(command) => command,
+            Err(msg) => return self.show_pill(msg, Some(id)),
+        };
+        match crate::editor::launch(command, &file) {
+            Launch::Tab(argv) => {
                 // A program that can't start says why itself (a pill).
                 if let Ok(idx) = self.spawn_tab_running(cwd, argv) {
                     self.set_active_tab(idx);
@@ -8900,7 +8901,15 @@ impl App {
                     }
                 }
             }
-            Err(msg) => self.show_pill(msg, Some(id)),
+            Launch::Detached(argv) => {
+                let window = match s {
+                    Surface::Main => self.window.as_deref(),
+                    Surface::Detached(p) => self.detached.get(p).map(|d| &*d.window),
+                };
+                if let Some(window) = window {
+                    self.opener.launch(window, argv, cwd);
+                }
+            }
         }
     }
 
@@ -12619,8 +12628,8 @@ impl App {
                             // gets the press, otherwise a cell / word / line
                             // selection starts (Shift always selects).
                             // A file name the Ctrl+hover found opens in the editor.
-                            if let Some(file) = clicked_file(&self.modifiers, dw.link_hover.as_ref()) {
-                                self.open_file(Surface::Detached(pos), file);
+                            if let Some(name) = clicked_file_name(&self.modifiers, dw.link_hover.as_ref()) {
+                                self.open_file_name(Surface::Detached(pos), name);
                                 return;
                             }
                             let geom = detached_grid_geom(dw, ui_font, show_hud, padding);
@@ -15426,7 +15435,7 @@ impl ApplicationHandler<AppEvent> for App {
                         // runs while a link is hovered).
                         if dw.link_hover.is_some() {
                             if let Some((line, col)) = dw.link_hover_cell {
-                                dw.link_hover = Self::hover_link(&dw.tab, line, col, dw.link_hover.as_ref());
+                                dw.link_hover = hover_link(&dw.tab.terminal, line, col);
                                 if dw.link_hover.is_none() {
                                     dw.window.set_cursor(dw.resize_zone.cursor_icon());
                                 }
@@ -15538,6 +15547,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.sync_backdrop_image();
                 self.mark_dirty_all();
             }
+            AppEvent::FileFound(window, found) => self.file_found(window, found),
         }
     }
 
@@ -16309,8 +16319,8 @@ impl ApplicationHandler<AppEvent> for App {
                         // terminal convention for copying out of mouse-grabbing
                         // programs (Claude Code, vim, htop, tmux).
                         // A file name the Ctrl+hover found opens in the editor.
-                        if let Some(file) = clicked_file(&self.modifiers, self.link_hover.as_ref()) {
-                            self.open_file(Surface::Main, file);
+                        if let Some(name) = clicked_file_name(&self.modifiers, self.link_hover.as_ref()) {
+                            self.open_file_name(Surface::Main, name);
                             return;
                         }
                         let link_mod = link_modifier_held(&self.modifiers);
@@ -21468,7 +21478,7 @@ mod url_open_tests {
             uri: "https://evil.example/x".into(),
             spans: vec![(0, 0, 4)],
             hidden_target,
-            file: None,
+            file_name: false,
         };
         let ctrl = ModifiersState::CONTROL;
         assert_eq!(link_target_preview(&ctrl, Some(&hit(true))).as_deref(), Some("https://evil.example/x"));
@@ -21480,27 +21490,24 @@ mod url_open_tests {
             uri: format!("https://good.example:443-login-{}@evil.example/", "a".repeat(300)),
             spans: vec![(0, 0, 4)],
             hidden_target: true,
-            file: None,
+            file_name: false,
         };
         assert_eq!(link_target_preview(&ctrl, Some(&spoof)).as_deref(), Some("https://…@evil.example/"));
     }
 
     #[test]
-    fn a_hovered_file_name_previews_its_file_and_a_ctrl_click_opens_it() {
-        use super::{clicked_file, link_target_preview};
+    fn a_ctrl_click_on_an_underlined_file_name_looks_it_up() {
+        use super::{clicked_file_name, link_target_preview};
         use winit::keyboard::ModifiersState;
-        let file = jetty_core::FileTarget { path: "/srv/p/src/main.rs".into(), line: Some(3), col: Some(5) };
-        let hit = |file| jetty_core::LinkHit { uri: "src/main.rs:3:5".into(), spans: vec![(0, 0, 14)], hidden_target: false, file };
+        let hit = |file_name| jetty_core::LinkHit { uri: "src/main.rs:3:5".into(), spans: vec![(0, 0, 14)], hidden_target: false, file_name };
         let (ctrl, none) = (ModifiersState::CONTROL, ModifiersState::empty());
-        let found = hit(Some(file.clone()));
-        assert_eq!(link_target_preview(&ctrl, Some(&found)).as_deref(), Some("/srv/p/src/main.rs:3:5"));
-        assert_eq!(link_target_preview(&none, Some(&found)), None, "no Ctrl: no hover");
-        assert_eq!(clicked_file(&ctrl, Some(&found)), Some(file));
-        // Shift selects; no Ctrl, no file found, no hover: nothing opens.
-        assert_eq!(clicked_file(&(ctrl | ModifiersState::SHIFT), Some(&found)), None);
-        assert_eq!(clicked_file(&none, Some(&found)), None);
-        assert_eq!(clicked_file(&ctrl, Some(&hit(None))), None);
-        assert_eq!(clicked_file(&ctrl, None), None);
+        assert_eq!(clicked_file_name(&ctrl, Some(&hit(true))).as_deref(), Some("src/main.rs:3:5"));
+        assert_eq!(link_target_preview(&ctrl, Some(&hit(true))), None, "the name shows itself");
+        // Shift selects; no Ctrl, a URL (gridmouse's), no hover: no lookup.
+        assert_eq!(clicked_file_name(&(ctrl | ModifiersState::SHIFT), Some(&hit(true))), None);
+        assert_eq!(clicked_file_name(&none, Some(&hit(true))), None);
+        assert_eq!(clicked_file_name(&ctrl, Some(&hit(false))), None);
+        assert_eq!(clicked_file_name(&ctrl, None), None);
     }
 }
 

@@ -296,13 +296,14 @@ fn match_quoted_path(chars: &[char], i: usize, limit: usize, quote: char) -> Opt
 }
 
 /// The file name a Ctrl+hover or Ctrl+click at char `idx` of a logical line
-/// points at, as a half-open `(start, end)` char range: `src/main.rs:3:5`,
-/// `./x.py`, `~/notes.md` — and, unlike hint mode's paths, a name with no `/`
-/// (`main.c:12:` from gcc, `grep -n` over `*.rs`, a name in `ls`). Whether it
-/// is a link is the app's call, once it found the file; this only says which
-/// text to look for. `None` on a URL (the URL is the link there) or off any
-/// name. Tokenized left to right like [`scan_line`], so a hover matches what a
-/// scan of the line would: O(N) over the line, run on a hovered-cell change.
+/// points at, as a half-open `(start, end)` char range — by its shape alone,
+/// with no look at the disk: a name with a `/` (`src/main.rs:3:5`, `./x.py`,
+/// `~/notes.md` — hint mode's paths), or a name with a line (`main.c:12:`
+/// from gcc, `Makefile:7:` from make, `grep -n` over `*.rs`). `None` on a URL
+/// (the URL is the link there), on a plain word (`error:`, `Makefile`,
+/// `example.com`), a time (`12:30`) or off any name. Tokenized left to right like [`scan_line`], so a hover
+/// matches what a scan of the line would: O(N) over the line, run on a
+/// hovered-cell change.
 pub fn path_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
     let n = chars.len();
     let mut url = crate::url::scan_urls_from(chars, 0);
@@ -319,7 +320,7 @@ pub fn path_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
         let limit = url.map_or(n, |(s, _)| s);
         if let Some(e) = match_file(chars, i, limit) {
             if idx < e {
-                return Some((i, e));
+                return looks_like_a_file(&chars[i..e]).then_some((i, e));
             }
             i = e;
             continue;
@@ -327,6 +328,15 @@ pub fn path_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
         i += 1;
     }
     None
+}
+
+/// Whether a [`match_file`] name reads as a file without a look at the disk:
+/// it has a `/` (what hint mode labels), or a line after a name with a letter
+/// in it (`host:8080` passes too — a click on it finds no file).
+fn looks_like_a_file(name: &[char]) -> bool {
+    let text: String = name.iter().collect();
+    let (file, line, _) = split_location(&text);
+    (name.len() > 1 && file.contains('/')) || (line.is_some() && file.chars().any(|c| c.is_ascii_alphabetic()))
 }
 
 /// `text` as `(path, line, column)`: a trailing `:line[:col]` taken off —
@@ -552,7 +562,7 @@ mod tests {
             ("at Object.<anonymous> (/home/u/app.js:7:13)", "/home/u/app.js:7:13"),
             ("see ~/notes.md.", "~/notes.md"),
             ("  File \"/tmp/a b/c.py\", line 3", "/tmp/a b/c.py"),
-            ("Makefile", "Makefile"),
+            ("Makefile:7: *** missing separator", "Makefile:7"),
         ] {
             let at = line.find(want).unwrap_or_else(|| panic!("{line}"));
             let span = at..at + want.chars().count();
@@ -576,8 +586,10 @@ mod tests {
         assert_eq!(path_at_str("// ../", 1), None);
         assert_eq!(path_at_str("//TODO later", 3), None);
         assert_eq!(path_at_str("abc", 99), None, "past the line");
-        // The colon after a word is no location: `error:` is `error`.
-        assert_eq!(path_at_str("error: boom", 2).as_deref(), Some("error"));
+        // A plain word, a host, a port, a version: no file by their shape.
+        for (line, i) in [("error: boom", 2), ("Makefile", 2), ("see example.com.", 6), ("at 12:30:45", 4), ("v1.2", 1)] {
+            assert_eq!(path_at_str(line, i), None, "{line:?}");
+        }
     }
 
     #[test]

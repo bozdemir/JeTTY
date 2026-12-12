@@ -1474,25 +1474,16 @@ pub struct LinkHit {
     /// name any address (or none), so the app shows `uri` before a click
     /// opens it. Never set for a plain-text URL — that text IS the target.
     pub hidden_target: bool,
-    /// For a file name ([`Terminal::path_at`], whose `uri` is the name as
-    /// printed): the local file it names, once the app found it — `None`
-    /// from the terminal, and for every URL.
-    pub file: Option<FileTarget>,
+    /// A file name ([`Terminal::path_at`]) rather than a URL: `uri` is the
+    /// name as printed (`src/main.rs:3:5`), and whether it names a file is
+    /// looked up only when it is clicked — the hover is its shape alone.
+    pub file_name: bool,
 }
 
 /// What a hover looks for in a logical line ([`crate::url::find_url_at`],
 /// [`crate::hints::path_at`]): the half-open char range covering an index.
 type LineFinder = fn(&[char], usize) -> Option<(usize, usize)>;
 
-/// A local file a link names: the file found on disk (an absolute path) and
-/// the line and column of a `path:line:col` reference
-/// ([`crate::hints::split_location`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileTarget {
-    pub path: std::path::PathBuf,
-    pub line: Option<u32>,
-    pub col: Option<u32>,
-}
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Terminal {
@@ -5488,17 +5479,17 @@ impl Terminal {
             }
             let uri = link.uri().to_string();
             let hidden_target = text.trim() != uri;
-            return Some(LinkHit { uri, spans, hidden_target, file: None });
+            return Some(LinkHit { uri, spans, hidden_target, file_name: false });
         }
 
         // Plain-text branch: the URL in the logical line around the cell.
         self.line_match_at(pt, crate::url::find_url_at)
     }
 
-    /// The file name at the given 0-based viewport cell, for the app to look
-    /// for on disk: `src/main.rs:3:5`, `~/notes.md`, `main.c:12:`
-    /// ([`crate::hints::path_at`] over the logical line around the cell, read
-    /// like [`Terminal::link_at`]'s plain URLs). `uri` is the name as printed;
+    /// The file name at the given 0-based viewport cell — `src/main.rs:3:5`,
+    /// `~/notes.md`, `main.c:12:` ([`crate::hints::path_at`] over the logical
+    /// line around the cell, read like [`Terminal::link_at`]'s plain URLs) —
+    /// as a [`LinkHit::file_name`]: by its shape, with no look at the disk.
     /// `None` on an OSC 8 hyperlink or a URL — those are `link_at`'s.
     pub fn path_at(&self, viewport_line: usize, col: usize) -> Option<LinkHit> {
         let viewport_line = viewport_line.min(self.rows.saturating_sub(1));
@@ -5507,7 +5498,7 @@ impl Terminal {
         if self.term.grid()[pt].hyperlink().is_some() {
             return None;
         }
-        self.line_match_at(pt, crate::hints::path_at)
+        self.line_match_at(pt, crate::hints::path_at).map(|hit| LinkHit { file_name: true, ..hit })
     }
 
     /// What `find` matches in the logical line around buffer point `pt`
@@ -5530,7 +5521,7 @@ impl Terminal {
                 }
             }
         }
-        Some(LinkHit { uri, spans, hidden_target: false, file: None })
+        Some(LinkHit { uri, spans, hidden_target: false, file_name: false })
     }
 
     /// What `find` (a plain-text URL, a file name) matches covering buffer
@@ -8057,7 +8048,7 @@ mod tests {
         let hit = t.path_at(1, 2).expect("the wrapped name");
         assert_eq!(hit.uri, "src/deep/mod.rs:12:5");
         assert_eq!(hit.spans, vec![(0, 5, 19), (1, 0, 4)]);
-        assert_eq!((hit.hidden_target, &hit.file), (false, &None), "the app finds the file");
+        assert_eq!((hit.hidden_target, hit.file_name), (false, true));
         assert_eq!(t.path_at(0, 6), Some(hit));
         assert!(t.link_at(0, 6).is_none(), "a name is no URL");
         // An OSC 8 link's text, a URL: those are link_at's.

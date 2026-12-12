@@ -45,19 +45,6 @@ impl Opener {
         self.launch(window, vec![OPENER.into(), url.into()], None);
     }
 
-    /// Show the local file `path` (an absolute path) for a click in `window`:
-    /// on macOS in the default text editor (`open -t` — an app or a
-    /// `.command` script is never run), elsewhere with `xdg-open` (the caller
-    /// keeps it from a file it could run: `editor::opener_refusal`).
-    pub fn open_file(&mut self, window: &winit::window::Window, path: &Path) {
-        let mut argv: Vec<OsString> = vec![OPENER.into()];
-        if cfg!(target_os = "macos") {
-            argv.push("-t".into());
-        }
-        argv.push(path.into());
-        self.launch(window, argv, None);
-    }
-
     /// Run `argv` (a program and its arguments, exec'd as given — no shell)
     /// for a click in `window` as [`Opener::open`] runs the opener: off the
     /// UI thread once its activation token is in, from `cwd` (`/` when
