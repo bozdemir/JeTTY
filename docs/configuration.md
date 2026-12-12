@@ -20,7 +20,7 @@ change.
 
 - **Live.** Saving the file — or a theme file — applies it within a moment, no
   restart. The exceptions are marked below: `summon_hotkey` (the global hotkey is
-  registered once; a reload says so), turning `hot_reload` back on, and
+  registered once; a reload says so — on Wayland it is asked again), turning `hot_reload` back on, and
   `show_welcome` (it is about the next launch). `shell` applies to tabs opened
   after the change.
 - **Forgiving.** A problem never resets your other settings. A value of the wrong
@@ -89,7 +89,7 @@ Names of fonts and themes are matched in any letter case, and a theme by its id
 | `scrollbar` | `"always"` | When the scrollbar shows: `"always"`, `"auto"` (while scrolled back, dragged or hovered) or `"never"` (no scrollbar and no gutter — the text gets the full width). |
 | `window_border` | `"none"` | A thin ring around the window: `"none"`, `"focus"` (while it has keyboard focus) or `"always"` (muted while unfocused), in the accent or the active tab's color. |
 | `summon_effect` | `"phosphor"` | How the window appears when summoned: `"none"`, `"bayer"`, `"phosphor"`, `"liquid"`, `"focus"`, `"pop"`, `"glide"` or `"fade"`. |
-| `summon_hotkey` | `"F9"` | The global hotkey that shows and hides JeTTY, e.g. `"F12"` or `"Ctrl+Shift+F12"`. Modifiers are `Ctrl`, `Shift`, `Alt` / `Option` and `Super` / `Cmd` — unlike `[keys]`, no `Opt`, `Win` or `Meta`. `"none"` grabs no key — bind `jetty --toggle` in your window manager instead, and F9 stays with your other apps. Applies after a restart. On Wayland JeTTY grabs no key: bind `jetty --toggle` in your compositor. |
+| `summon_hotkey` | `"F9"` | The global hotkey that shows and hides JeTTY, e.g. `"F12"` or `"Ctrl+Shift+F12"`. Modifiers are `Ctrl`, `Shift`, `Alt` / `Option` and `Super` / `Cmd` — unlike `[keys]`, no `Opt`, `Win` or `Meta`. `"none"` grabs no key — bind `jetty --toggle` in your window manager instead, and F9 stays with your other apps. Applies after a restart. On Wayland JeTTY grabs no key: it asks the desktop to bind it through the GlobalShortcuts portal (Plasma 6, GNOME 48+, …; the desktop may show a dialog to confirm it), and an edit applies right away. Without that portal, bind `jetty --toggle` in your compositor; `"none"` asks nothing. |
 | `focus_autohide` | `true` | Hide the window when it loses focus (drop-down terminal style). On X11 another program's keyboard grab — a held global shortcut, a window manager's move or resize, Alt+Tab while you choose — is not a focus loss: the window stays unless the focus ends up elsewhere. |
 | `close_last_tab` | `"quit"` | What closing the last tab does — its ×, `Ctrl+Shift+W`, a menu, or its shell exiting (`Ctrl+D`, `exit`): `"quit"` quits JeTTY, summon hotkey included; `"hide"` hides JeTTY and keeps it running — the next summon opens a fresh tab (your `shell`, in your home folder). A detached window's last tab closes only that window. The palette's **Quit JeTTY** still quits. |
 | `launch_at_login` | `false` | Start JeTTY hidden at login (an XDG autostart entry on Linux, a LaunchAgent on macOS); press the summon hotkey and it is there. Starting JeTTY never removes the entry: set `false` (or use the Settings toggle) while JeTTY runs. An entry switched off in the desktop's startup settings stays off (`Hidden=true` or `X-…-Autostart-enabled=false`). Ignored with `JETTY_CONFIG_DIR`. |

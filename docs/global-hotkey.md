@@ -3,10 +3,10 @@
 Jetty supports a global hotkey — **F9** by default — to show/hide the window from
 anywhere on the desktop, no need to click the taskbar or alt-tab. Pick another key
 with the `summon_hotkey` config key (`"F12"`, `"Ctrl+Shift+F12"`, …; read at
-startup). An invalid value falls back to F9, and a key that can't be grabbed is
-reported in the window — not only on stderr. `summon_hotkey = "none"` grabs no
-key at all: bind `jetty --toggle` in your window manager instead, and the key
-stays with your other apps.
+startup — on Wayland an edit applies right away). An invalid value falls back to
+F9, and a key that can't be grabbed is reported in the window — not only on
+stderr. `summon_hotkey = "none"` grabs no key at all: bind `jetty --toggle` in
+your window manager instead, and the key stays with your other apps.
 
 ## X11
 
@@ -59,7 +59,27 @@ hidden window from keeping the desktop's panels out of the way.
 
 Global key grabs are not available to regular apps on Wayland (by design), so
 JeTTY grabs no key there (not even through XWayland, where it would take the
-key from the X11 apps only). Bind **`jetty --toggle`** to a key in your
+key from the X11 apps only). It asks the desktop to bind the key instead,
+through the freedesktop **GlobalShortcuts portal**
+(`org.freedesktop.portal.GlobalShortcuts` — served by xdg-desktop-portal-kde on
+Plasma 6, xdg-desktop-portal-gnome on GNOME 48+, xdg-desktop-portal-hyprland,
+…): at startup it opens a portal session and binds one shortcut, "Summon
+JeTTY", with `summon_hotkey` as the preferred key. **The desktop may show a
+dialog** to confirm the key or pick another one — that is expected; the welcome
+splash says so while it asks, and the help (`?`) then names the key as the
+desktop does. Each press summons or hides JeTTY as F9 does on X11, with the
+activation token the portal hands over (see below). The portal remembers what
+you approved for JeTTY's app id (`jetty`, the name of its desktop entry), so a
+restart binds the key again; you can change it later in the desktop's shortcut
+settings. An edit of `summon_hotkey` while JeTTY runs asks once more, in a new
+session; `"none"` drops the shortcut. One thread waits on the session bus for
+the portal's signals — it sleeps until one arrives: no polling, no idle CPU.
+
+Where nothing binds it — no portal, a portal without GlobalShortcuts (most
+wlroots compositors: sway, river, …), a dialog you cancelled — JeTTY says so
+once in the window and asks no more until the next restart or edit of the key
+(`summon_hotkey = "none"` asks nothing and says nothing). Then — or anywhere,
+the portal's shortcut or not — bind **`jetty --toggle`** to a key in your
 compositor: the first press launches Jetty, and each press after toggles the
 running instance over a Unix socket (`$XDG_RUNTIME_DIR/jetty.sock`; without an
 `XDG_RUNTIME_DIR` that is yours and 0700 — always on macOS — a private 0700
@@ -92,12 +112,15 @@ none place its window, so `summon_monitor = "pointer"` changes nothing there:
 the compositor puts the reopened window where it puts any new window —
 usually on the active output (the one with the pointer or the focus).
 
-This is a generic, compositor-independent path — no portal, no
-desktop-environment-specific code, works on every compositor (KWin, Mutter,
-sway, Hyprland, niri — tiling ones included). Once hidden, the window comes
-back only through that binding (or `jetty --show`, or launching JeTTY again
-from the app menu, which forwards a toggle): a Wayland app cannot listen for a
-key it doesn't have focus for.
+The `jetty --toggle` binding is a generic, compositor-independent path — no
+portal, no desktop-environment-specific code, works on every compositor (KWin,
+Mutter, sway, Hyprland, niri — tiling ones included); the portal is a
+freedesktop standard too, with no desktop-specific call either. Once hidden,
+the window comes back only through the portal's shortcut or that binding (or
+`jetty --show`, or launching JeTTY again from the app menu, which forwards a
+toggle): a Wayland app cannot listen for a key it doesn't have focus for.
+
+Without the portal's shortcut, bind it yourself:
 
 ### KDE Plasma (Wayland)
 
@@ -167,6 +190,8 @@ it runs brings the terminal back, like `jetty --show`.
 - The built-in grab is JeTTY's own on X11 (`jetty_platform::hotkey`) and the
   `global-hotkey` crate's Carbon hotkey on macOS; `summon_hotkey` uses that
   crate's syntax on both, with the modifiers `Ctrl`, `Shift`, `Alt` / `Option`
-  and `Super` / `Cmd` (unlike `[keys]`, no `Opt`, `Win` or `Meta`). Wayland has
-  no global grab for apps, which is why the compositor binding + IPC path is
-  required there. (Jetty runs on Linux and macOS; it does not build on Windows.)
+  and `Super` / `Cmd` (unlike `[keys]`, no `Opt`, `Win` or `Meta`); on Wayland
+  JeTTY hands the portal the same key in the freedesktop shortcuts syntax
+  (`Ctrl+Shift+F12` → `CTRL+SHIFT+F12`). Wayland has no global grab for apps,
+  which is why the portal's shortcut or the compositor binding + IPC path
+  summons JeTTY there. (Jetty runs on Linux and macOS; it does not build on Windows.)
