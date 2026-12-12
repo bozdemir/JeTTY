@@ -693,6 +693,30 @@ fn redraw_step(kv: u8, b: u8) -> u8 {
     }
 }
 
+/// The `click_events=` parameter of an OSC 133 `A` (kitty's extension, read by
+/// Ghostty too): the shell moves its own cursor when a click on its command
+/// line is sent to it as an SGR mouse press — the row counted on the screen
+/// (`=1`) or from the prompt's first line (`=2`). See [`Terminal::prompt_click`].
+const CLICK_EVENTS: &[u8] = b"click_events=";
+
+/// Advance the `click_events=1|2` match of the current OSC 133 parameter by one
+/// byte ([`KV_MISMATCH`] once it can't be one): past the name, `ck` is the
+/// name's length plus the value read.
+fn click_step(ck: u8, b: u8) -> u8 {
+    let name = CLICK_EVENTS.len() as u8;
+    match CLICK_EVENTS.get(usize::from(ck)) {
+        Some(&want) if want == b => ck + 1,
+        None if ck == name && matches!(b, b'1' | b'2') => name + (b - b'0'),
+        _ => KV_MISMATCH,
+    }
+}
+
+/// The `click_events` value (1 or 2) a parameter [`click_step`] matched whole,
+/// else 0.
+fn click_value(ck: u8) -> u8 {
+    ck.checked_sub(CLICK_EVENTS.len() as u8).filter(|v| matches!(v, 1 | 2)).unwrap_or(0)
+}
+
 /// Cap on the sixel carry buffer (`sixel_buf`). A never-terminated or hostile
 /// sixel cannot grow memory without bound: past this the scanner latches
 /// `sixel_overflow`, keeps scanning for the terminator to resync, then DROPS the
@@ -818,8 +842,19 @@ enum Scan {
     /// `code_done` is set by a SECOND `;` so `aid=<n>` params never corrupt the
     /// exit code (only the first param after the letter is the exit status).
     /// `kv` matches the current parameter against [`REDRAW_OFF`];
-    /// `no_redraw` latches once one matched (an `A;redraw=0`).
-    Payload { letter: u8, code: Option<u32>, in_code: bool, code_done: bool, kv: u8, no_redraw: bool },
+    /// `no_redraw` latches once one matched (an `A;redraw=0`). `ck` matches it
+    /// against `click_events=1|2` ([`click_step`]); `clicks` keeps the value of
+    /// the last one that matched (0: none).
+    Payload {
+        letter: u8,
+        code: Option<u32>,
+        in_code: bool,
+        code_done: bool,
+        kv: u8,
+        no_redraw: bool,
+        ck: u8,
+        clicks: u8,
+    },
     /// Inside `ESC ]`, matching the rest of a notification's introducer —
     /// `777;notify;` or `99;` — (`n` bytes of [`NotifyOsc::prefix`] matched).
     NotifyPrefix { osc: NotifyOsc, n: u8 },
@@ -890,6 +925,10 @@ struct CmdBlock {
     /// The shell repaints this whole prompt after a resize (false for an
     /// `A;redraw=0`, e.g. bash: readline repaints only a prompt's last line).
     redraws: bool,
+    /// The `A`'s `click_events` (kitty's): 1 or 2 — the shell takes a click on
+    /// its command line as an SGR press, rows counted on the screen (1) or from
+    /// this prompt's line (2); 0 — it doesn't ([`Terminal::prompt_click`]).
+    click_events: u8,
 }
 
 impl CmdBlock {
@@ -949,6 +988,17 @@ pub enum NoOutput {
     Dropped,
     /// A full-screen program shows the alternate screen.
     AltScreen,
+}
+
+/// What moves the shell's cursor to a cell clicked on the command line being
+/// edited ([`Terminal::prompt_click`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptClick {
+    /// The shell reads clicks itself (its prompt mark said `click_events`, as
+    /// fish 4's does): send it a left press at this 1-based cell, SGR-encoded.
+    Report { col: usize, row: usize },
+    /// Press Left (`right == false`) or Right `count` times.
+    Arrows { right: bool, count: usize },
 }
 
 /// The shell command between its prompt mark (`A`) and its completion (`D`) —
@@ -2276,6 +2326,8 @@ impl Terminal {
                                     code_done: false,
                                     kv: KV_MISMATCH,
                                     no_redraw: false,
+                                    ck: KV_MISMATCH,
+                                    clicks: 0,
                                 }
                             } else {
                                 Scan::Prefix { n: n2 }
@@ -2376,7 +2428,7 @@ impl Terminal {
                 {
                     start = self.abort_osc(bytes, start, i);
                 }
-                Scan::Payload { letter, code, in_code, code_done, kv, no_redraw } => match b {
+                Scan::Payload { letter, code, in_code, code_done, kv, no_redraw, ck, clicks } => match b {
                     // BEL / CAN / SUB / ESC(=ST) all end the OSC (vte parity).
                     0x07 | 0x18 | 0x1a | 0x1b => {
                         let is_esc = b == 0x1b;
@@ -2386,7 +2438,11 @@ impl Terminal {
                         // is identical whether read in this feed or a later split).
                         self.advance_slice(&bytes[start..k]);
                         let redraws = !(no_redraw || usize::from(kv) == REDRAW_OFF.len());
-                        self.bind_mark(letter, code.map(|c| c as i32), redraws);
+                        let clicks = match click_value(ck) {
+                            0 => clicks,
+                            v => v,
+                        };
+                        self.bind_mark(letter, code.map(|c| c as i32), redraws, clicks);
                         // ESC leaves alacritty in Escape state and may begin a new
                         // sequence (the trailing `\` of an ST is consumed there).
                         self.scan = if is_esc { Scan::Esc } else { Scan::Ground };
@@ -2403,6 +2459,11 @@ impl Terminal {
                             code_done: in_code || code_done,
                             kv: 0,
                             no_redraw: no_redraw || usize::from(kv) == REDRAW_OFF.len(),
+                            ck: 0,
+                            clicks: match click_value(ck) {
+                                0 => clicks,
+                                v => v,
+                            },
                         };
                         self.osc_len += 1;
                         i += 1;
@@ -2419,8 +2480,9 @@ impl Terminal {
                             .saturating_mul(10)
                             .saturating_add((b - b'0') as u32)
                             .min(EXIT_CODE_MAX);
-                        let kv = redraw_step(kv, b);
-                        self.scan = Scan::Payload { letter, code: Some(next), in_code, code_done, kv, no_redraw };
+                        let (kv, ck) = (redraw_step(kv, b), click_step(ck, b));
+                        self.scan =
+                            Scan::Payload { letter, code: Some(next), in_code, code_done, kv, no_redraw, ck, clicks };
                         self.osc_len += 1;
                         i += 1;
                     }
@@ -2429,13 +2491,13 @@ impl Terminal {
                         // non-digit inside the code field (e.g. `k=v`) makes the
                         // exit code unknown (None), closed so trailing digits do
                         // not resurrect it.
-                        let kv = if in_code { redraw_step(kv, b) } else { kv };
+                        let (kv, ck) = if in_code { (redraw_step(kv, b), click_step(ck, b)) } else { (kv, ck) };
                         self.scan = if letter == 0 && !in_code {
-                            Scan::Payload { letter: b, code, in_code, code_done, kv, no_redraw }
+                            Scan::Payload { letter: b, code, in_code, code_done, kv, no_redraw, ck, clicks }
                         } else if in_code && !code_done {
-                            Scan::Payload { letter, code: None, in_code, code_done: true, kv, no_redraw }
+                            Scan::Payload { letter, code: None, in_code, code_done: true, kv, no_redraw, ck, clicks }
                         } else {
-                            Scan::Payload { letter, code, in_code, code_done, kv, no_redraw }
+                            Scan::Payload { letter, code, in_code, code_done, kv, no_redraw, ck, clicks }
                         };
                         self.osc_len += 1;
                         i += 1;
@@ -3540,7 +3602,7 @@ impl Terminal {
     /// has been advanced. No-op on the alt screen (OSC 133 inside a TUI is
     /// meaningless). Coalesces a duplicate A on the same line so p10k + our own
     /// snippet both emitting A cannot create two blocks.
-    fn bind_mark(&mut self, letter: u8, exit: Option<i32>, redraws: bool) {
+    fn bind_mark(&mut self, letter: u8, exit: Option<i32>, redraws: bool, clicks: u8) {
         // Inside a DEC 2026 synchronized update vte is still BUFFERING the bytes
         // before this mark, so the cursor has not reached the mark's row yet —
         // nor has a buffered alt-screen exit run. Flush the update now (the
@@ -3559,7 +3621,12 @@ impl Terminal {
                 // integration + ours) or a redraw (the transient prompt). Keyed
                 // on that prompt's MARK: once a resize dropped the marks, the
                 // shell's repaint of the same line must mark it again.
-                if self.marks.back().is_some_and(|m| m.prompt == abs && !m.finished && m.output.is_none()) {
+                if let Some(m) = self.marks.back_mut().filter(|m| m.prompt == abs && !m.finished && m.output.is_none()) {
+                    // …whose `click_events` still counts (one integration may
+                    // send it, the other not).
+                    if clicks != 0 {
+                        m.click_events = clicks;
+                    }
                     return;
                 }
                 // Run-selection readiness signal: count each DISTINCT prompt
@@ -3598,6 +3665,7 @@ impl Terminal {
                     exit: None,
                     finished: false,
                     redraws,
+                    click_events: clicks,
                 });
                 let history = self.term.grid().history_size();
                 self.prune_marks(history);
@@ -5924,6 +5992,99 @@ impl Terminal {
         self.scroll_offset() != before
     }
 
+    /// What moves the shell's cursor to viewport cell (`row`, `col`), clicked
+    /// while the shell edits a command line: the newest prompt is open and its
+    /// command hasn't started (no `C`), on the primary screen, the cursor
+    /// shown. `None` off that command line, or on the cursor's own cell.
+    ///
+    /// A shell whose `A` said `click_events` gets the click itself, anywhere
+    /// at or below its prompt, as kitty and Ghostty send it
+    /// ([`PromptClick::Report`]): it knows its own line. Any other gets arrow
+    /// presses, one per character between the cursor and the click — a wide
+    /// one is one press — along the command line's first logical line only:
+    /// from the `B` mark through the rows it soft-wraps into. Past a hard
+    /// break sits a continuation prompt (zsh's `for>`) that can't be told from
+    /// typed text, so nothing moves there. Rightward the presses stop at the
+    /// end of the typed text, a right prompt (zsh's RPROMPT) counting as past
+    /// it: a press too many accepts a zsh-autosuggestion, or rings readline's
+    /// bell. Reads a few rows of the screen, once per click.
+    pub fn prompt_click(&self, row: usize, col: usize) -> Option<PromptClick> {
+        let mode = self.term.mode();
+        if mode.contains(TermMode::ALT_SCREEN) || !mode.contains(TermMode::SHOW_CURSOR) {
+            return None;
+        }
+        let m = self.marks.back().filter(|m| !m.finished && m.output.is_none())?;
+        let grid = self.term.grid();
+        let cursor = grid.cursor.point;
+        let cur = self.abs_top + cursor.line.0 as i64;
+        let click = self.viewport_row_abs(row);
+        let cols = self.cols;
+        let col = col.min(cols - 1);
+        if cur < m.prompt || click < m.prompt {
+            return None;
+        }
+        if m.click_events != 0 {
+            // A row of the screen: the scrollback has none to name.
+            let screen_row = click - self.abs_top;
+            if screen_row >= self.rows as i64 {
+                return None;
+            }
+            let row = if m.click_events == 2 { click - m.prompt } else { screen_row };
+            return Some(PromptClick::Report { col: col + 1, row: row as usize + 1 });
+        }
+        let b = m.input?;
+        let bottom = self.abs_top + self.rows as i64 - 1;
+        if b < self.abs_top + grid.topmost_line().0 as i64 || b > bottom {
+            return None;
+        }
+        let last_col = Column(cols - 1);
+        let mut end = b;
+        while end < bottom && grid[Line((end - self.abs_top) as i32)][last_col].flags.contains(Flags::WRAPLINE) {
+            end += 1;
+        }
+        if !(b..=end).contains(&cur) || !(b..=end).contains(&click) {
+            return None;
+        }
+        // The logical line's cells, numbered from the `B` row's column 0.
+        let cell = |k: usize| &grid[Line((b - self.abs_top) as i32 + (k / cols) as i32)][Column(k % cols)];
+        let is_char = |k: usize| !cell(k).flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+        let blank = |k: usize| is_char(k) && matches!(cell(k).c, ' ' | '\0');
+        let text = |k: usize| is_char(k) && !blank(k);
+        let start = m.input_col.min(cols - 1);
+        let from = (cur - b) as usize * cols + cursor.column.0;
+        let mut to = (click - b) as usize * cols + col;
+        if from < start || to < start {
+            return None;
+        }
+        // A wide char's right half is the char.
+        if to > start && cell(to).flags.contains(Flags::WIDE_CHAR_SPACER) {
+            to -= 1;
+        }
+        // One row: text flush with its right edge, behind two blanks or more
+        // and right of the cursor, is a right prompt — a click there is a click
+        // past the typed text.
+        if end == b {
+            if let Some(last) = (start..cols).rev().find(|&k| text(k)).filter(|&k| k + 3 >= cols) {
+                let mut s = last;
+                while s >= start + 2 && !(blank(s - 1) && blank(s - 2)) {
+                    s -= 1;
+                }
+                if s >= start + 2 && from < s && to >= s {
+                    to = s - 1;
+                }
+            }
+        }
+        let chars = |a: usize, z: usize| (a..z).filter(|&k| is_char(k)).count();
+        let (right, count) = if to < from {
+            (false, chars(to, from))
+        } else {
+            // Not past the typed text: just after its last char at most.
+            let last = (from..=to).rev().find(|&k| text(k))?;
+            (true, chars(from, to.min(last + 1)))
+        };
+        (count > 0).then_some(PromptClick::Arrows { right, count })
+    }
+
     /// Set (or replace) the scrollback-search query and recompute all matches.
     ///
     /// The query is a LITERAL string (regex metachars are escaped) compiled
@@ -6858,6 +7019,7 @@ mod tests {
             exit: None,
             finished: true,
             redraws: true,
+            click_events: 0,
         };
         let mut fast_path_hits = 0;
         for _ in 0..300 {
@@ -9712,6 +9874,151 @@ mod tests {
             t.feed(&[*b]);
         }
         assert_eq!(t.marks.back().map(|m| m.redraws), Some(false));
+    }
+
+    #[test]
+    fn click_events_param_is_read_from_any_a_parameter() {
+        let parse = |payload: &[u8]| {
+            let mut t = Terminal::new(20, 5);
+            t.feed(payload);
+            t.marks.back().map(|m| (m.click_events, m.redraws))
+        };
+        assert_eq!(parse(b"\x1b]133;A\x07"), Some((0, true)));
+        assert_eq!(parse(b"\x1b]133;A;click_events=1\x07"), Some((1, true)));
+        assert_eq!(parse(b"\x1b]133;A;aid=9;click_events=2;redraw=0\x1b\\"), Some((2, false)));
+        assert_eq!(parse(b"\x1b]133;A;special_key=1;click_events=1\x07"), Some((1, true)));
+        for no in [&b"click_events=0"[..], b"click_events=3", b"click_events=12", b"click_events=", b"xclick_events=1"] {
+            let payload = [&b"\x1b]133;A;"[..], no, b"\x07"].concat();
+            assert_eq!(parse(&payload), Some((0, true)), "{}", String::from_utf8_lossy(no));
+        }
+        // Split across feeds at every byte.
+        let mut t = Terminal::new(20, 5);
+        for b in b"\x1b]133;A;click_events=1\x07" {
+            t.feed(&[*b]);
+        }
+        assert_eq!(t.marks.back().map(|m| m.click_events), Some(1));
+        // A repeated A for the same prompt (p10k + our snippet) keeps it.
+        t.feed(b"\x1b]133;A\x07");
+        assert_eq!((t.marks.len(), t.marks.back().map(|m| m.click_events)), (1, Some(1)));
+    }
+
+    /// A prompt `$ ` with shell integration's B, then `typed` — the cursor
+    /// where typing left it.
+    fn typed_prompt(cols: usize, typed: &str) -> Terminal {
+        let mut t = Terminal::new(cols, 6);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        t.feed(typed.as_bytes());
+        t
+    }
+
+    const fn left(count: usize) -> Option<PromptClick> {
+        Some(PromptClick::Arrows { right: false, count })
+    }
+
+    const fn right(count: usize) -> Option<PromptClick> {
+        Some(PromptClick::Arrows { right: true, count })
+    }
+
+    #[test]
+    fn a_click_on_the_command_line_counts_the_characters_to_it() {
+        // `echo hello` in columns 2..12, the cursor after it at 12.
+        let mut t = typed_prompt(20, "echo hello");
+        assert_eq!(t.prompt_click(0, 3), left(9), "onto the `c`");
+        assert_eq!(t.prompt_click(0, 2), left(10), "onto the first char");
+        assert_eq!(t.prompt_click(0, 12), None, "the cursor's own cell");
+        assert_eq!(t.prompt_click(0, 16), None, "past the text: the cursor is already at its end");
+        assert_eq!(t.prompt_click(0, 0), None, "the prompt is not the command line");
+        assert_eq!(t.prompt_click(1, 3), None, "below the command line");
+        t.feed(b"\x1b[8D"); // the cursor back on the `h` of `echo` (column 4)
+        assert_eq!(t.prompt_click(0, 9), right(5), "onto the first `l`");
+        assert_eq!(t.prompt_click(0, 6), right(2), "onto the space between the words");
+        assert_eq!(t.prompt_click(0, 17), right(8), "past the text: just after it");
+    }
+
+    #[test]
+    fn a_wide_char_is_one_arrow_and_either_half_clicks_it() {
+        // `a界b` from column 2: 界 takes columns 3 and 4, the cursor is at 6.
+        let t = typed_prompt(20, "a\u{754c}b");
+        assert_eq!(t.prompt_click(0, 5), left(1), "onto the `b`");
+        assert_eq!(t.prompt_click(0, 4), left(2), "the wide char's right half");
+        assert_eq!(t.prompt_click(0, 3), left(2), "its left half");
+        assert_eq!(t.prompt_click(0, 2), left(3), "onto the `a`");
+        let mut t = typed_prompt(20, "a\u{754c}b");
+        t.feed(b"\x1b[4D"); // the cursor on the `a`
+        assert_eq!(t.prompt_click(0, 4), right(1));
+        assert_eq!(t.prompt_click(0, 5), right(2));
+        // A wide char that didn't fit leaves a spacer at the row's end: no char.
+        let t = typed_prompt(6, "abc\u{754c}d"); // `$ abc` + spacer, then `界d`
+        assert_eq!(t.prompt_click(0, 2), left(5), "the spacer costs no arrow");
+    }
+
+    #[test]
+    fn arrows_follow_a_soft_wrapped_command_line_but_stop_at_a_hard_break() {
+        // 10 columns: `$ abcdefgh` wraps into `ijklmn`, the cursor at row 1 col 6.
+        let mut t = typed_prompt(10, "abcdefghijklmn");
+        assert_eq!(t.prompt_click(0, 4), left(12), "up across the wrap onto the `c`");
+        assert_eq!(t.prompt_click(1, 0), left(6), "onto the `i`");
+        t.feed(b"\x1b[1;7H"); // the cursor back on the `e` (row 0, col 6)
+        assert_eq!(t.prompt_click(1, 2), right(6), "down across the wrap onto the `k`");
+        assert_eq!(t.prompt_click(1, 9), right(10), "past the text on the wrapped row");
+        // A continuation line after a hard break (zsh's `for>`): never.
+        let mut t = typed_prompt(10, "abc");
+        t.feed(b"\r\n> de");
+        assert_eq!(t.prompt_click(1, 3), None, "on the continuation line");
+        assert_eq!(t.prompt_click(0, 2), None, "back up to the first line");
+    }
+
+    #[test]
+    fn a_right_prompt_counts_as_past_the_typed_text() {
+        // zsh draws RPROMPT flush right on the command line's row: `ls -la`
+        // in columns 2..8, `─╯` in 27..29, the cursor back on the `s`.
+        let mut t = typed_prompt(30, "ls -la");
+        t.feed("\x1b[28G\u{2500}\u{256f}\x1b[4G".as_bytes());
+        assert_eq!(t.prompt_click(0, 28), right(5), "on the right prompt: the end of `ls -la`");
+        assert_eq!(t.prompt_click(0, 20), right(5), "in the gap before it");
+        assert_eq!(t.prompt_click(0, 6), right(3), "on the text itself");
+        // Typed text reaching the right edge with single spaces is text.
+        let mut t = typed_prompt(12, "ab cd ef g");
+        t.feed(b"\x1b[3G");
+        assert_eq!(t.prompt_click(0, 11), right(9));
+    }
+
+    #[test]
+    fn a_shell_that_takes_click_events_gets_the_click_itself() {
+        let mut t = Terminal::new(20, 6);
+        t.feed(b"\x1b]133;A;click_events=1\x07$ ls");
+        assert_eq!(t.prompt_click(2, 5), Some(PromptClick::Report { col: 6, row: 3 }), "anywhere below");
+        assert_eq!(t.prompt_click(0, 0), Some(PromptClick::Report { col: 1, row: 1 }), "on the prompt");
+        // `=2`: rows counted from the prompt's, here on row 1.
+        let mut t = Terminal::new(20, 6);
+        t.feed(b"out\r\n\x1b]133;A;click_events=2\x07$ ls");
+        assert_eq!(t.prompt_click(3, 0), Some(PromptClick::Report { col: 1, row: 3 }));
+        assert_eq!(t.prompt_click(0, 0), None, "above the prompt");
+    }
+
+    #[test]
+    fn a_click_moves_nothing_unless_a_command_line_is_being_edited() {
+        // No shell integration.
+        let mut t = Terminal::new(20, 6);
+        t.feed(b"$ echo hi");
+        assert_eq!(t.prompt_click(0, 3), None);
+        // No B: where the command line starts is unknown.
+        let mut t = Terminal::new(20, 6);
+        t.feed(b"\x1b]133;A\x07$ echo hi");
+        assert_eq!(t.prompt_click(0, 3), None);
+        // The command runs (C).
+        let mut t = typed_prompt(20, "sleep 9");
+        t.feed(b"\r\n\x1b]133;C\x07");
+        assert_eq!(t.prompt_click(0, 3), None);
+        // The cursor hidden, the alternate screen.
+        let mut t = typed_prompt(20, "echo hi");
+        assert_eq!(t.prompt_click(0, 3), left(6), "premise");
+        t.feed(b"\x1b[?25l");
+        assert_eq!(t.prompt_click(0, 3), None, "hidden cursor");
+        t.feed(b"\x1b[?25h\x1b[?1049h");
+        assert_eq!(t.prompt_click(0, 3), None, "alternate screen");
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(t.prompt_click(0, 3), left(6), "back on the primary screen");
     }
 
     #[test]

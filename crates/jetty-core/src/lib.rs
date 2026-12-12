@@ -29,7 +29,7 @@ pub use snapshot::{
 };
 pub use terminal::{
     osc52_load_reply, CommandCompletion, LinkHit, NoOutput, Osc52Target, OutputOf, OutputRange, Progress,
-    ProgressState, Terminal, ViewSpot, OSC52_MAX_BYTES, SEARCH_MAX_MATCHES, SEARCH_MAX_QUERY, WIDE_SPACER,
+    ProgressState, PromptClick, Terminal, ViewSpot, OSC52_MAX_BYTES, SEARCH_MAX_MATCHES, SEARCH_MAX_QUERY, WIDE_SPACER,
 };
 pub use theme::Theme;
 pub use theme::{builtins, set_registry, theme_at, theme_count, theme_index, theme_list};
