@@ -217,7 +217,7 @@ pub fn pos_in_monitor_rect(pos: (i32, i32), mon_pos: (i32, i32), mon_size: (u32,
 /// It is therefore matched against the LIVE `available_monitors()` list and the
 /// live handle (fresh geometry) is used; an unmatched one falls through to 2/3.
 ///
-/// Shared by `center_window`, `dock_window_top` and the fullscreen path so all
+/// Shared by `center_window_sized`, `dock_window_top` and the fullscreen path so all
 /// three agree on "which screen". Lives in `jetty-platform` (not `jetty-app`)
 /// because the crate dependency only points one way: `jetty-app` →
 /// `jetty-platform`, never the reverse.

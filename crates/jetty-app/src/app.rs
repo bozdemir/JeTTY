@@ -760,6 +760,9 @@ enum HideCause {
     User,
     /// The focus-loss auto-hide: the focus has already gone to another app.
     FocusLoss,
+    /// A summon taking the shown window to the pointer's monitor
+    /// (`summon_monitor = "pointer"`): it comes right back, there.
+    Move,
 }
 
 /// How a summon asks for focus.
@@ -1116,6 +1119,10 @@ pub struct App {
     /// left (config `close_last_tab`): quit (default), or hide and stay
     /// resident with no tab until the next summon opens one (`out_of_tabs`).
     close_last_tab: crate::config::CloseLastTab,
+    /// Which monitor a summon shows the main window on (config
+    /// `summon_monitor`): the one it was on (default), or the one under the
+    /// pointer (`summon_target`).
+    summon_monitor: crate::config::SummonMonitor,
     /// Scrollback history limit in lines (config `scrollback_lines`, clamped
     /// 100..=100_000, default 10_000). Applied live to every tab (main +
     /// detached) when changed via the Settings cycler.
@@ -2341,6 +2348,7 @@ impl App {
             main_fullscreen: false,
             focus_autohide: true,
             close_last_tab: crate::config::CloseLastTab::Quit,
+            summon_monitor: crate::config::SummonMonitor::Last,
             scrollback_lines: 10_000,
             launch_at_login: false,
             launch_at_login_in_file: None,
@@ -2639,6 +2647,7 @@ impl App {
         app.dropdown_width_pct = cfg.dropdown_width_pct.clamp(0.2, 1.0);
         app.focus_autohide = cfg.focus_autohide;
         app.close_last_tab = cfg.close_last_tab;
+        app.summon_monitor = cfg.summon_monitor;
         // Re-clamp for belt-and-suspenders (mirrors the opacity/font clamps
         // above); Config::load's sanitize pass already applied this range.
         app.scrollback_lines = cfg.scrollback_lines.clamp(100, 100_000);
@@ -2939,6 +2948,7 @@ impl App {
             dropdown_width_pct: self.dropdown_width_pct,
             focus_autohide: self.focus_autohide,
             close_last_tab: self.close_last_tab,
+            summon_monitor: self.summon_monitor,
             launch_at_login: self.launch_at_login,
             summon_hotkey: self.summon_hotkey.clone(),
             shell: self.shell.clone(),
@@ -3691,10 +3701,11 @@ impl App {
             self.dropdown_width_pct = dw;
             self.redock_if_dropdown();
         }
-        // Focus auto-hide, and what closing the last tab does (read when it
-        // happens: nothing to apply now).
+        // Focus auto-hide, what closing the last tab does and the monitor a
+        // summon picks (read when it happens: nothing to apply now).
         self.focus_autohide = cfg.focus_autohide;
         self.close_last_tab = cfg.close_last_tab;
+        self.summon_monitor = cfg.summon_monitor;
         // Scrollback (live to every tab + detached).
         let sb = cfg.scrollback_lines.clamp(100, 100_000);
         if sb != self.scrollback_lines {
@@ -4001,7 +4012,7 @@ impl App {
     fn redock_if_dropdown(&mut self) {
         if self.visible && dock_reassert_ok(self.window_mode, self.main_fullscreen) {
             if let Some(w) = &self.window {
-                self.dock_rect = dock_window_top(w, self.dropdown_width_pct, self.dropdown_height_pct);
+                self.dock_rect = dock_window_top(w, self.dropdown_width_pct, self.dropdown_height_pct, None);
                 self.top_flush_dirty = true;
                 self.pending_dock_frames = 5;
                 self.request_main_paint();
@@ -4488,7 +4499,7 @@ impl App {
                 // move lands before the resize, while the window still has its
                 // old size, and a window manager keeping it on screen shifts it
                 // (KWin did: centred for 1000×640 while still 1728×972).
-                self.pending_center_pos = center_window_sized(&win, Some(size));
+                self.pending_center_pos = center_window_sized(&win, Some(size), None);
                 self.pending_center_size = None;
                 self.pending_center_frames = if self.pending_center_pos.is_some() { 5 } else { 0 };
             }
@@ -8033,7 +8044,7 @@ impl App {
             // off-screen.
             let maximized = win.is_maximized();
             let size = self.center_size.or(self.last_windowed_size).unwrap_or_else(|| win.outer_size());
-            let restorable = self.last_pos.and_then(|p| spot_on_monitor(&win, p, size)).is_some();
+            let restorable = self.last_pos.and_then(|p| spot_on_monitor(&win, p, size, None)).is_some();
             let (dock_frames, center_frames) =
                 fullscreen_exit_frames(self.visible, maximized, self.window_mode, restorable);
             self.pending_dock_frames = dock_frames;
@@ -8064,7 +8075,7 @@ impl App {
                         // whichever lands first the re-assertion settles it.
                         let give_back = self.center_size.take();
                         self.pending_center_pos =
-                            place_center(&win, &mut self.last_pos, give_back, self.last_windowed_size);
+                            place_center(&win, &mut self.last_pos, give_back, self.last_windowed_size, None);
                         self.pending_center_size = give_back;
                         if self.pending_center_pos.is_none() {
                             // No monitor info ⇒ nothing was issued ⇒ nothing to
@@ -8074,7 +8085,7 @@ impl App {
                         }
                     }
                     WindowMode::Dropdown => {
-                        self.dock_rect = dock_window_top(&win, self.dropdown_width_pct, self.dropdown_height_pct);
+                        self.dock_rect = dock_window_top(&win, self.dropdown_width_pct, self.dropdown_height_pct, None);
                         // No slide here: this is a restore, not a summon.
                     }
                 }
@@ -8347,7 +8358,7 @@ impl App {
                 if self.visible && self.center_size.is_some() {
                     if let Some(win) = &self.window {
                         let give_back = self.center_size.take();
-                        self.pending_center_pos = place_center(win, &mut self.last_pos, give_back, None);
+                        self.pending_center_pos = place_center(win, &mut self.last_pos, give_back, None, None);
                         self.pending_center_size = give_back;
                         self.pending_center_frames = if self.pending_center_pos.is_some() { 5 } else { 0 };
                     }
@@ -8360,7 +8371,7 @@ impl App {
                 // next F9.
                 if self.visible {
                     if let Some(w) = &self.window {
-                        self.dock_rect = dock_window_top(w, self.dropdown_width_pct, self.dropdown_height_pct);
+                        self.dock_rect = dock_window_top(w, self.dropdown_width_pct, self.dropdown_height_pct, None);
                     }
                     self.pending_dock_frames = 5;
                     self.slide_anim = slide_start(self.motion_reduced(), std::time::Instant::now());
@@ -10335,6 +10346,8 @@ impl App {
             // re-show the window (see `toggle_action`). The focus has already
             // gone somewhere else: no application hide.
             HideCause::FocusLoss => self.autohidden_at = Some(std::time::Instant::now()),
+            // Shown again at once: the application stays as it is.
+            HideCause::Move => {}
         }
         // A slide or summon reveal in flight: their only expiry point is inside
         // the acquire_frame success path, which a hidden surface may never reach
@@ -10503,6 +10516,17 @@ impl App {
             .unwrap_or(1.0)
     }
 
+    /// The monitor a summon shows the main window `win` on when that is not
+    /// the one it was on: with `summon_monitor = "pointer"`, the one under the
+    /// pointer — one X round trip, asked once per summon, never per frame.
+    /// `None` with "last", and on Wayland: no client is told where the
+    /// pointer is, and the compositor places the window it summons.
+    fn summon_target(&self, win: &Window) -> Option<winit::monitor::MonitorHandle> {
+        (self.summon_monitor == crate::config::SummonMonitor::Pointer)
+            .then(|| jetty_platform::monitor_under_pointer(win))
+            .flatten()
+    }
+
     /// The main window's OS title (taskbar, Alt+Tab): the active tab's.
     fn main_os_title(&self) -> String {
         let active_title = self.tabs.get(self.active).map(|t| t.title.as_str()).unwrap_or("JeTTY");
@@ -10569,6 +10593,17 @@ impl App {
                 .is_some_and(|w| summon_reopens(by, self.main_focused, jetty_platform::hide_kind(w)))
         {
             self.set_visibility_by(false, by, event_loop);
+        }
+        // `summon_monitor = "pointer"`: the monitor under the pointer, asked
+        // once per summon. A window shown on another one is taken off screen
+        // and summoned there below — every mode's placement, as from hidden.
+        let target = if want { self.window.as_deref().and_then(|w| self.summon_target(w)) } else { None };
+        if self.visible
+            && target.as_ref().is_some_and(|t| {
+                shown_elsewhere(t, self.window.as_deref().and_then(jetty_platform::monitor_for_window).as_ref())
+            })
+        {
+            self.hide_main_window(HideCause::Move, event_loop);
         }
         // A redundant `--show` (already visible) just raises/focuses; a redundant
         // `--hide` (already hidden) is a no-op.
@@ -10665,6 +10700,15 @@ impl App {
                         let _ = win.request_inner_size(s);
                     }
                     win.set_visible(true);
+                    // Onto a monitor of another DPI the window keeps its
+                    // logical size: say which — its size now, at its scale
+                    // now — so the `ScaleFactorChanged` the move brings sizes
+                    // it from that, not from the new scale X11 already
+                    // reports for the old pixels (`main_size_for_scale`).
+                    if target.as_ref().is_some_and(|m| m.scale_factor() != win.scale_factor()) {
+                        let size = give_back.unwrap_or_else(|| win.inner_size());
+                        self.main_dpi_size = Some(logical_size_now(size, win.scale_factor()));
+                    }
                     // Re-summon at the spot the user left it — kept whole on a
                     // connected monitor; one unplugged while hidden centres on
                     // a live monitor instead (F32); first → centre. X11/KWin
@@ -10673,7 +10717,7 @@ impl App {
                     // it (and a size given back) on the next few post-map
                     // redraws (mirrors pending_dock_frames) or the WM's own
                     // placement wins.
-                    self.pending_center_pos = place_center(win, &mut self.last_pos, give_back, None);
+                    self.pending_center_pos = place_center(win, &mut self.last_pos, give_back, None, target.as_ref());
                     self.pending_center_size = give_back;
                     self.pending_center_frames = if self.pending_center_pos.is_some() { 5 } else { 0 };
                 }
@@ -10684,7 +10728,8 @@ impl App {
                     // re-asserts the top-strip geometry on the next few
                     // post-map redraws so it actually docks to the top.
                     win.set_visible(true);
-                    self.dock_rect = dock_window_top(win, self.dropdown_width_pct, self.dropdown_height_pct);
+                    self.dock_rect =
+                        dock_window_top(win, self.dropdown_width_pct, self.dropdown_height_pct, target.as_ref());
                     self.pending_dock_frames = 5;
                     // Arm the render-side slide-down (not with reduced
                     // motion: the window simply appears, docked).
@@ -10713,6 +10758,13 @@ impl App {
                     // corners are flat for those frames), but the blueprint's
                     // "nothing is deferred here" claim was simply wrong.
                     win.set_visible(true);
+                    // On the pointer's monitor: the windowed spot goes there
+                    // first — kept when it is on that monitor, else centred —
+                    // as the spot an F11 escape comes back to, and on macOS the
+                    // screen the fullscreen fills.
+                    let spot = target
+                        .as_ref()
+                        .and_then(|m| place_center(win, &mut self.last_pos, None, self.last_windowed_size, Some(m)));
                     // Same capture as `set_main_fullscreen(true)` — this inline
                     // enter used to bypass it, which left an F11 escape (and a
                     // Settings switch back to Center) with no position AND no
@@ -10729,8 +10781,13 @@ impl App {
                         &mut self.last_pos,
                         &mut self.last_windowed_size,
                     );
+                    // …the spot just asked for, not one read back before the
+                    // window manager has moved the window.
+                    if spot.is_some() {
+                        self.last_pos = spot;
+                    }
                     self.main_fullscreen = true;
-                    jetty_platform::set_window_fullscreen(win, true);
+                    jetty_platform::set_window_fullscreen_on(win, true, target.clone());
                     // NO Center/Dropdown geometry, NO dock/center counters, NO
                     // slide: the summon reveal effect (`summon_pending` below) is
                     // this mode's appearance animation, and it is
@@ -14774,9 +14831,14 @@ impl ApplicationHandler<AppEvent> for App {
         if self.window_mode == WindowMode::Dropdown {
             self.center_size = Some(window.inner_size());
         }
+        // `summon_monitor = "pointer"`: the first open too, on the monitor
+        // under the pointer.
+        let target = if self.start_hidden { None } else { self.summon_target(&window) };
         match self.window_mode {
             _ if self.start_hidden => {}
-            WindowMode::Center => center_window(&window),
+            WindowMode::Center => {
+                let _ = center_window_sized(&window, None, target.as_ref());
+            }
             WindowMode::Fullscreen => {
                 // `build_window` already created AND ordered/mapped the window
                 // (winit's default attributes are visible+active), so the "entering
@@ -14797,11 +14859,16 @@ impl ApplicationHandler<AppEvent> for App {
                     &mut self.last_pos,
                     &mut self.last_windowed_size,
                 );
+                // macOS fills the screen the window is on: put it there.
+                if target.is_some() {
+                    let _ = center_window_sized(&window, None, target.as_ref());
+                }
                 self.main_fullscreen = true;
-                jetty_platform::set_window_fullscreen(&window, true);
+                jetty_platform::set_window_fullscreen_on(&window, true, target.clone());
             }
             WindowMode::Dropdown => {
-                self.dock_rect = dock_window_top(&window, self.dropdown_width_pct, self.dropdown_height_pct);
+                self.dock_rect =
+                    dock_window_top(&window, self.dropdown_width_pct, self.dropdown_height_pct, target.as_ref());
                 // KWin ignores the pre-map dock above (window not realized yet) →
                 // re-assert on the first post-map redraws so it actually lands at
                 // the top strip instead of the WM's default (centered) placement.
@@ -19984,6 +20051,24 @@ fn center_reassert_ok(mode: WindowMode, fullscreen: bool) -> bool {
 /// A monitor as `(origin, size)`, physical px.
 type MonitorRect = ((i32, i32), (u32, u32));
 
+/// A window's size as [`jetty_platform::DpiSize`] knows it after a request:
+/// `size` (physical px at `scale`) is the size it has, and its logical size.
+fn logical_size_now(size: winit::dpi::PhysicalSize<u32>, scale: f64) -> jetty_platform::DpiSize {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    jetty_platform::DpiSize {
+        logical: (f64::from(size.width) / s, f64::from(size.height) / s),
+        requested: (size.width, size.height),
+    }
+}
+
+/// Whether a summon onto the `target` monitor (`summon_monitor = "pointer"`)
+/// takes a shown window off `shown_on` — the monitor it is on, `None` when
+/// that can't be told — to show it there afresh: only when it is somewhere
+/// else. Pure.
+fn shown_elsewhere<M: PartialEq>(target: &M, shown_on: Option<&M>) -> bool {
+    shown_on.is_some_and(|on| on != target)
+}
+
 /// Where a saved Center-mode spot `pos` puts a `size` window now (all physical
 /// px), given the connected `monitors`: on the monitor that holds its top-left
 /// corner, moved just enough to keep the whole window on it — a monitor that
@@ -19998,16 +20083,20 @@ fn keep_on_monitor(pos: (i32, i32), size: (u32, u32), monitors: &[MonitorRect]) 
     Some(crate::detached::clamp_pos(pos.0, pos.1, size.0, size.1, (mon_pos.0, mon_pos.1, mon_size.0, mon_size.1)))
 }
 
-/// [`keep_on_monitor`] over `win`'s connected monitors.
+/// [`keep_on_monitor`] over `win`'s connected monitors — or over `on` alone,
+/// the one a summon picked (`summon_monitor = "pointer"`): a spot on any
+/// other monitor is then no spot to come back to.
 fn spot_on_monitor(
     win: &Arc<Window>,
     pos: winit::dpi::PhysicalPosition<i32>,
     size: winit::dpi::PhysicalSize<u32>,
+    on: Option<&winit::monitor::MonitorHandle>,
 ) -> Option<winit::dpi::PhysicalPosition<i32>> {
-    let monitors: Vec<MonitorRect> = win
-        .available_monitors()
-        .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)))
-        .collect();
+    let rect = |m: &winit::monitor::MonitorHandle| ((m.position().x, m.position().y), (m.size().width, m.size().height));
+    let monitors: Vec<MonitorRect> = match on {
+        Some(m) => vec![rect(m)],
+        None => win.available_monitors().map(|m| rect(&m)).collect(),
+    };
     keep_on_monitor((pos.x, pos.y), (size.width, size.height), &monitors)
         .map(|(x, y)| winit::dpi::PhysicalPosition::new(x, y))
 }
@@ -20017,7 +20106,9 @@ fn spot_on_monitor(
 /// `center_size`), at the spot the user left it (`last_pos`, kept whole on its
 /// monitor) or centred — and that spot forgotten when it is gone. `size` is
 /// the window's size when nothing is given back and the live one is stale (the
-/// fullscreen exit's capture); `None` reads it.
+/// fullscreen exit's capture); `None` reads it. `on`: the monitor a summon
+/// picked (`summon_monitor = "pointer"`) — the spot is kept only when it is
+/// on that one, else the window is centred there; `None`: the window's own.
 ///
 /// Returns the spot it asked for, which the caller re-asserts on the next few
 /// post-map frames (`pending_center_*`, together with `give_back`): a window
@@ -20030,6 +20121,7 @@ fn place_center(
     last_pos: &mut Option<winit::dpi::PhysicalPosition<i32>>,
     give_back: Option<winit::dpi::PhysicalSize<u32>>,
     size: Option<winit::dpi::PhysicalSize<u32>>,
+    on: Option<&winit::monitor::MonitorHandle>,
 ) -> Option<winit::dpi::PhysicalPosition<i32>> {
     if let Some(s) = give_back {
         // A window manager may take a monitor-wide window for a maximized one
@@ -20039,14 +20131,14 @@ fn place_center(
         let _ = win.request_inner_size(s);
     }
     let size = give_back.or(size).unwrap_or_else(|| win.outer_size());
-    match last_pos.and_then(|p| spot_on_monitor(win, p, size)) {
+    match last_pos.and_then(|p| spot_on_monitor(win, p, size, on)) {
         Some(pos) => {
             win.set_outer_position(pos);
             Some(pos)
         }
         None => {
             *last_pos = None;
-            center_window_sized(win, Some(size))
+            center_window_sized(win, Some(size), on)
         }
     }
 }
@@ -20261,14 +20353,23 @@ fn centered_pos(mon_pos: (i32, i32), mon_size: (u32, u32), win_size: (u32, u32))
 /// unconditionally, so the fallback legs only ever fire on macOS/Wayland — the
 /// refactor is about having ONE monitor-choosing chain, not about a hidden-window
 /// bug that X11 could exhibit.
+///
+/// `on` names the monitor instead — the one a summon picked (`summon_monitor =
+/// "pointer"`). The window is centred by the size it will have there: a
+/// monitor of another DPI keeps its logical size (its `ScaleFactorChanged`),
+/// and centring by today's pixels left it off centre until that re-centred it.
 fn center_window_sized(
     win: &Arc<Window>,
     size: Option<winit::dpi::PhysicalSize<u32>>,
+    on: Option<&winit::monitor::MonitorHandle>,
 ) -> Option<winit::dpi::PhysicalPosition<i32>> {
-    let mon = jetty_platform::monitor_for_window(win)?;
+    let mon = on.cloned().or_else(|| jetty_platform::monitor_for_window(win))?;
     let mon_pos = mon.position(); // physical px; nonzero on secondary monitors
     let mon_size = mon.size();
-    let win_size = size.unwrap_or_else(|| win.outer_size());
+    let mut win_size = size.unwrap_or_else(|| win.outer_size());
+    if on.is_some() {
+        win_size = jetty_platform::size_at_scale(win_size, win.scale_factor(), mon.scale_factor());
+    }
     // Center WITHIN the current monitor: add the monitor's origin so a
     // multi-monitor setup centers on the right screen (the old code dropped
     // position() and always centered relative to (0,0) — a real bug).
@@ -20278,15 +20379,8 @@ fn center_window_sized(
         (win_size.width, win_size.height),
     );
     let pos = winit::dpi::PhysicalPosition::new(x, y);
-    win.set_outer_position(pos);
+    jetty_platform::set_position_on(win, pos, &mon);
     Some(pos)
-}
-
-/// Centre `win` on its monitor using its CURRENT size. The plain-windowed entry
-/// point (first open, Center-mode summon); the fullscreen exit uses
-/// `center_window_sized` with the size captured before the enter.
-fn center_window(win: &Arc<Window>) {
-    let _ = center_window_sized(win, None);
 }
 
 /// A docked Dropdown strip: its outer top-left and inner size, physical px.
@@ -20322,9 +20416,15 @@ fn dock_rect(area: (i32, i32, u32, u32), width_pct: f32, height_pct: f32) -> Doc
 /// The monitor is resolved by the SHARED `jetty_platform::monitor_for_window`
 /// chain (current monitor → the monitor containing the last outer position → the
 /// first available), which is where this function's own hidden-window fallback
-/// was factored out to.
-fn dock_window_top(win: &Arc<Window>, width_pct: f32, height_pct: f32) -> Option<DockRect> {
-    let mon = jetty_platform::monitor_for_window(win)?;
+/// was factored out to — or is `on`, the one a summon picked (`summon_monitor
+/// = "pointer"`).
+fn dock_window_top(
+    win: &Arc<Window>,
+    width_pct: f32,
+    height_pct: f32,
+    on: Option<&winit::monitor::MonitorHandle>,
+) -> Option<DockRect> {
+    let mon = on.cloned().or_else(|| jetty_platform::monitor_for_window(win))?;
     let (area_pos, area_size) = jetty_platform::work_area(win, &mon);
     let rect = dock_rect((area_pos.x, area_pos.y, area_size.width, area_size.height), width_pct, height_pct);
     if std::env::var("JETTY_DEBUG_DOCK").is_ok() {
@@ -20336,7 +20436,10 @@ fn dock_window_top(win: &Arc<Window>, width_pct: f32, height_pct: f32) -> Option
             win.outer_position(),
         );
     }
-    apply_dock(win, rect);
+    // Onto the monitor in its own coordinates first (macOS reads a position
+    // at the window's scale); the size then reads at the scale it has there.
+    jetty_platform::set_position_on(win, rect.0, &mon);
+    let _ = win.request_inner_size(rect.1);
     Some(rect)
 }
 
@@ -22128,6 +22231,49 @@ mod fullscreen_helper_tests {
         // The monitor holding the spot was unplugged (F32): no spot — centre.
         assert_eq!(keep_on_monitor((2900, 500), (1000, 640), &[((0, 0), (1920, 1080))]), None);
         assert_eq!(keep_on_monitor((10, 10), (1000, 640), &[]), None);
+    }
+
+    #[test]
+    fn a_pointer_summon_keeps_the_spot_only_on_the_pointers_monitor() {
+        use super::{centered_pos, keep_on_monitor, shown_elsewhere};
+        // `summon_monitor = "pointer"` judges the spot against the pointer's
+        // monitor alone (`spot_on_monitor`).
+        let left = ((0, 0), (1920u32, 1080u32));
+        let right = ((1920, 0), (2560u32, 1440u32));
+        // Left at (460, 220), the pointer on that monitor: back at the spot.
+        assert_eq!(keep_on_monitor((460, 220), (1000, 640), &[left]), Some((460, 220)));
+        // The pointer on the other monitor: no spot there — centred on it.
+        assert_eq!(keep_on_monitor((460, 220), (1000, 640), &[right]), None);
+        assert_eq!(centered_pos(right.0, right.1, (1000, 640)), (2700, 400));
+        // A spot on a monitor unplugged while hidden is on no pointer's monitor.
+        assert_eq!(keep_on_monitor((4600, 100), (1000, 640), &[left]), None);
+        // A shown window comes over only from another monitor — and stays
+        // where it is when its monitor can't be told.
+        assert!(shown_elsewhere(&"right", Some(&"left")));
+        assert!(!shown_elsewhere(&"right", Some(&"right")));
+        assert!(!shown_elsewhere(&"right", None));
+    }
+
+    #[test]
+    fn a_summon_onto_another_dpi_keeps_the_logical_size() {
+        use super::{centered_pos, logical_size_now};
+        use jetty_platform::{dpi_change_size, size_at_scale, MIN_TERMINAL_SIZE as MIN};
+        use winit::dpi::PhysicalSize;
+        let mon = Some((3840, 2160));
+        // A 1000×640 window at 1× summoned onto a 2× monitor beside it is
+        // centred by the size it will have there…
+        let there = size_at_scale(PhysicalSize::new(1000, 640), 1.0, 2.0);
+        assert_eq!(centered_pos((1920, 0), (3840, 2160), (there.width, there.height)), (2840, 440));
+        // …and gets it: X11's ScaleFactorChanged reports the new scale with
+        // the old pixels, which alone read as half the logical size.
+        let before = logical_size_now(PhysicalSize::new(1000, 640), 1.0);
+        assert_eq!(dpi_change_size((1000, 640), 2.0, 2.0, Some(before), mon, MIN).requested, (2000, 1280));
+        assert_eq!(dpi_change_size((1000, 640), 2.0, 2.0, None, mon, MIN).requested, (1000, 640));
+        // macOS reports the new pixels with it: the same size either way.
+        assert_eq!(dpi_change_size((2000, 1280), 2.0, 2.0, Some(before), mon, MIN).requested, (2000, 1280));
+        // And back onto the 1× monitor.
+        let back = logical_size_now(PhysicalSize::new(2000, 1280), 2.0);
+        assert_eq!(dpi_change_size((2000, 1280), 1.0, 1.0, Some(back), mon, MIN).requested, (1000, 640));
     }
 
     #[test]

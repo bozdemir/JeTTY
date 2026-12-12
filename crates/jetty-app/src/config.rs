@@ -138,6 +138,11 @@ pub struct Config {
     /// Hide the window on focus loss (Yakuake-style auto-hide). Default ON.
     #[serde(default = "default_focus_autohide")]
     pub focus_autohide: bool,
+    /// Which monitor a summon shows the window on: `"last"` (default) the one
+    /// it was on; `"pointer"` the one under the mouse pointer. See
+    /// [`SummonMonitor`].
+    #[serde(default)]
+    pub summon_monitor: SummonMonitor,
     /// What closing the last tab does — its ✕, Ctrl+Shift+W, a menu, or its
     /// shell exiting: `"quit"` (default) quits JeTTY, summon hotkey included;
     /// `"hide"` hides it and keeps it running, and the next summon opens a
@@ -633,6 +638,55 @@ impl Serialize for CloseLastTab {
 impl<'de> Deserialize<'de> for CloseLastTab {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Ok(CloseLastTab::parse(&String::deserialize(d)?))
+    }
+}
+
+/// Which monitor a summon — the hotkey, `jetty --toggle` / `--show` /
+/// `--new-tab`, a Dock click — shows the main window on (config key
+/// `summon_monitor`):
+/// * `"last"` (default, the long-standing behaviour) — the one it was on,
+///   back at the spot it was left;
+/// * `"pointer"` — the one under the mouse pointer, placed there by the
+///   window mode's rules (centred unless the spot it was left at is on that
+///   monitor; docked at its top; filling it). A window shown on another
+///   monitor comes over.
+///
+/// Wayland tells no client where the pointer is: there the compositor
+/// places the window either way. Unknown values read as `"last"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SummonMonitor {
+    #[default]
+    Last,
+    Pointer,
+}
+
+impl SummonMonitor {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SummonMonitor::Last => "last",
+            SummonMonitor::Pointer => "pointer",
+        }
+    }
+
+    /// Lenient parse (case-insensitive); anything unknown is the default.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pointer" => SummonMonitor::Pointer,
+            _ => SummonMonitor::Last,
+        }
+    }
+}
+
+impl Serialize for SummonMonitor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SummonMonitor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(SummonMonitor::parse(&String::deserialize(d)?))
     }
 }
 
@@ -1190,6 +1244,7 @@ impl Default for Config {
             dropdown_height_pct: default_dropdown_height_pct(),
             dropdown_width_pct: default_dropdown_width_pct(),
             focus_autohide: default_focus_autohide(),
+            summon_monitor: SummonMonitor::default(),
             close_last_tab: CloseLastTab::default(),
             launch_at_login: default_launch_at_login(),
             summon_hotkey: default_summon_hotkey(),
@@ -2646,6 +2701,7 @@ mod tests {
             dropdown_height_pct: 0.6,
             dropdown_width_pct: 1.0,
             focus_autohide: false,
+            summon_monitor: SummonMonitor::Pointer,
             close_last_tab: CloseLastTab::Hide,
             launch_at_login: false,
             summon_hotkey: "F12".to_string(),
@@ -2737,6 +2793,7 @@ mod tests {
             dropdown_height_pct: 0.5,
             dropdown_width_pct: 1.0,
             focus_autohide: true,
+            summon_monitor: SummonMonitor::Last,
             close_last_tab: CloseLastTab::Quit,
             launch_at_login: true,
             summon_hotkey: "F9".to_string(),
@@ -3021,6 +3078,39 @@ corner_radius = 8.0
             assert!(text.contains(&format!("close_last_tab = \"{}\"", m.as_str())), "{text}");
             let back: Config = toml::from_str(&text).unwrap();
             assert_eq!(back.close_last_tab, m);
+        }
+    }
+
+    #[test]
+    fn summon_monitor_parses_leniently_and_round_trips() {
+        let parse = |s: &str| Config::parse_with_base(s, &Config::default(), "using the default").unwrap();
+        assert_eq!(Config::default().summon_monitor, SummonMonitor::Last, "today's behaviour");
+        assert_eq!(parse("theme = \"dracula\"\n").0.summon_monitor, SummonMonitor::Last);
+        for (src, want) in [
+            ("summon_monitor = \"last\"", SummonMonitor::Last),
+            ("summon_monitor = \"pointer\"", SummonMonitor::Pointer),
+            ("summon_monitor = \" Pointer \"", SummonMonitor::Pointer),
+        ] {
+            let (cfg, warnings) = parse(src);
+            assert_eq!(cfg.summon_monitor, want, "{src}");
+            assert!(warnings.is_empty(), "{src}: {warnings:?}");
+        }
+        // A typo reads as the default and says what was meant.
+        let (cfg, warnings) = parse("summon_monitor = \"pointr\"\n");
+        assert_eq!(cfg.summon_monitor, SummonMonitor::Last);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("did you mean `pointer`?"), "{warnings:?}");
+        // On a reload, a bad value keeps the one in use.
+        let live = Config { summon_monitor: SummonMonitor::Pointer, ..Config::default() };
+        let (cfg, warnings) = Config::parse_with_base("summon_monitor = 2\n", &live, "keeping the current value").unwrap();
+        assert_eq!((cfg.summon_monitor, warnings.len()), (SummonMonitor::Pointer, 1), "{warnings:?}");
+        // Saved spelling.
+        for m in [SummonMonitor::Last, SummonMonitor::Pointer] {
+            let c = Config { summon_monitor: m, ..Config::default() };
+            let text = toml::to_string(&c).unwrap();
+            assert!(text.contains(&format!("summon_monitor = \"{}\"", m.as_str())), "{text}");
+            let back: Config = toml::from_str(&text).unwrap();
+            assert_eq!(back.summon_monitor, m);
         }
     }
 

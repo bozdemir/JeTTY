@@ -82,6 +82,7 @@ Names of fonts and themes are matched in any letter case, and a theme by its id
 | `window_mode` | `"center"` | How the summon hotkey shows the window: `"center"` (centered, or where you left it), `"dropdown"` (a full-width strip that slides down from the top) or `"fullscreen"` (the whole monitor). `F11` toggles fullscreen for the moment without changing this. |
 | `dropdown_height_pct` | `0.5` | The dropdown's height as a fraction of the monitor, `0.25`–`1` — of what panels, the macOS menu bar and the Dock leave free: the strip hangs from a top panel and never runs under a bottom one. |
 | `dropdown_width_pct` | `1.0` | The dropdown's width as a fraction of the monitor, `0.2`–`1`. |
+| `summon_monitor` | `"last"` | Which monitor a summon — the hotkey, `jetty --toggle` / `--show` / `--new-tab`, a Dock click — shows JeTTY on: `"last"` the one it was on; `"pointer"` the one under the mouse pointer, placed by `window_mode` there (centred — or back where you left it, if that is on this monitor; docked at its top; filling it). A window still shown on another monitor comes over. Wayland tells no app where the pointer is: there the compositor picks the monitor (usually the active one). |
 | `corner_radius` | `10.0` | Window corner radius in logical pixels, `0`–`24`. |
 | `padding_x` | `8.0` | Space between the window's left and right edges and the text, in logical pixels, `0`–`64`. The scrollbar lives in the right padding. |
 | `padding_y` | `4.0` | Space above and below the text, in logical pixels, `0`–`64`. |

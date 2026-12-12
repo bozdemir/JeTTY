@@ -39,6 +39,13 @@ On summon the window is placed according to `window_mode` — centred the first
 time, then back where you left it as long as that spot is on a connected monitor
 (Center), re-docked to the top strip (Dropdown), or expanded to cover the whole
 monitor (Fullscreen) — then takes keyboard focus and replays the reveal effect.
+With `summon_monitor = "pointer"` the summon picks the monitor under the mouse
+pointer instead — asked once per summon (on X11 a single `QueryPointer`; on
+macOS `NSEvent.mouseLocation`), never in between — and places the window there
+by the same rules: centred unless the spot you left it at is on that monitor,
+docked at that monitor's top, or filling it. A window still shown on another
+monitor (with `focus_autohide = false`) comes over when you press F9 for it.
+On a monitor of another scale the window keeps its size in logical pixels.
 (Jetty launches visible — unless started with `--background` — so the first F9
 press after startup hides it.)
 
@@ -79,6 +86,11 @@ token your compositor gives the `jetty --toggle` it launches
 window only with one (KWin's "Extreme" focus-stealing prevention, for one). A
 summon of a window that is open but behind another app closes and reopens it
 the same way, in front. Hidden, JeTTY has no taskbar entry, as on X11.
+
+Wayland tells no app where the pointer is outside its own windows, and lets
+none place its window, so `summon_monitor = "pointer"` changes nothing there:
+the compositor puts the reopened window where it puts any new window —
+usually on the active output (the one with the pointer or the focus).
 
 This is a generic, compositor-independent path — no portal, no
 desktop-environment-specific code, works on every compositor (KWin, Mutter,
