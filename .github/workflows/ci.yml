@@ -79,6 +79,10 @@ jobs:
   # warnings, and the desktop entry + AppStream metadata the packages ship.
   lint:
     runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml says "stable"; this keeps every cargo call in the
+      # job on the pinned toolchain below.
+      RUSTUP_TOOLCHAIN: "1.94.1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -90,7 +94,9 @@ jobs:
       - name: Install Rust (+ clippy)
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          # Pinned to the toolchain the gate runs locally: a new stable clippy adds
+          # lints CI would fail on before anyone can see them. Bump it on purpose.
+          toolchain: "1.94.1"
           components: clippy
 
       - name: Cache cargo
