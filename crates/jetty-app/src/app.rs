@@ -54,6 +54,38 @@ pub enum AppEvent {
     /// A Ctrl+clicked (or hinted) file name was looked up off the UI thread
     /// (`editor::look_up`) for the window it was clicked in: what was found.
     FileFound(WindowId, crate::editor::Found),
+    /// The desktop's GlobalShortcuts portal bound the Wayland summon key — or
+    /// not (`portal_hotkey`'s listener thread). A press of it arrives as
+    /// `ActivationToken` + `ToggleVisibility`, like a forwarded `jetty --toggle`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    SummonShortcut(crate::portal_hotkey::Report),
+}
+
+/// What the desktop's GlobalShortcuts portal made of the summon key on
+/// Wayland (`portal_hotkey`): what the help and the welcome splash name.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+enum SummonShortcut {
+    /// Not asked for (X11 grabs, macOS registers, `summon_hotkey = "none"`)
+    /// or not bound: a key bound to `jetty --toggle` summons JeTTY.
+    #[default]
+    Unbound,
+    /// The portal is asked to bind this key; the desktop may show a dialog
+    /// to confirm (or change) it first.
+    Asking(String),
+    /// Bound: the key as the desktop names it.
+    Bound(String),
+}
+
+/// The Wayland summon key's portal listener (`portal_hotkey`).
+#[cfg(all(unix, not(target_os = "macos")))]
+enum SummonPortal {
+    /// Not started: `summon_hotkey = "none"` so far.
+    Idle,
+    /// Asking the portal, or bound.
+    Running(crate::portal_hotkey::Listener),
+    /// The desktop has no GlobalShortcuts portal: never asked again.
+    Unavailable,
 }
 
 /// Window-summon reveal effect, selectable in Settings and persisted in config.
@@ -1145,6 +1177,12 @@ pub struct App {
     /// first window): an edit of the key takes effect only after a restart,
     /// and a reload says so — unless it names this one again.
     summon_hotkey_registered: Option<String>,
+    /// What the desktop's shortcut portal made of the summon key (Wayland).
+    summon_shortcut: SummonShortcut,
+    /// The summon key's portal listener — `Some` for a Wayland window, which
+    /// asks the desktop's GlobalShortcuts portal instead of grabbing a key.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    summon_portal: Option<SummonPortal>,
     /// Shell to launch (the `shell` config key). Empty = auto-detect
     /// ($SHELL → passwd → /bin/bash); a path forces that shell.
     shell: String,
@@ -2400,6 +2438,9 @@ impl App {
             launch_at_login_in_file: None,
             summon_hotkey: "F9".to_string(),
             summon_hotkey_registered: None,
+            summon_shortcut: SummonShortcut::Unbound,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            summon_portal: None,
             shell: String::new(),
             editor: String::new(),
             editor_in_tab: true,
@@ -2816,7 +2857,8 @@ impl App {
     /// copies), plus the static, non-keymap rows (right-click / URL open / Ctrl+D
     /// EOF — what it does in the last tab, `close_last_tab` — / Esc).
     /// `summon_hotkey` is the global key that summons JeTTY
-    /// ([`App::summon_key_shown`]; `None` on Wayland). Cached in `self.help_rows`
+    /// ([`App::summon_key_shown`]; `None` on Wayland until the desktop's
+    /// shortcut portal binds one). Cached in `self.help_rows`
     /// (`refresh_help_rows`), so the render path never re-derives it.
     fn compute_help_rows(
         km: &crate::keymap::KeyMap,
@@ -2931,16 +2973,30 @@ impl App {
     /// The global key the help names for summoning JeTTY: the one the grab was
     /// registered with (an edited `summon_hotkey` applies after a restart) —
     /// before the grab, the one it will be, F9 for an invalid value — and none
-    /// on a Wayland session or with `summon_hotkey = "none"`, where a shortcut
-    /// running `jetty --toggle` is the global key.
+    /// with `summon_hotkey = "none"`, where a shortcut running `jetty --toggle`
+    /// is the global key. On a Wayland session: the key the desktop's shortcut
+    /// portal bound, as it names it — none while it is not bound.
     fn summon_key_shown(&self) -> Option<String> {
         if wayland_session() {
-            return None;
+            return match &self.summon_shortcut {
+                SummonShortcut::Bound(key) => Some(key.clone()),
+                _ => None,
+            };
         }
         let registered = self.summon_hotkey_registered.as_deref();
         let key = registered.unwrap_or_else(|| summon_hotkey_name(&self.summon_hotkey));
         // `summon_hotkey = "none"`: a shortcut bound to `jetty --toggle`, as on Wayland.
         (!crate::config::summon_hotkey_off(key)).then(|| key.to_string())
+    }
+
+    /// The welcome splash's Summon row: the summoning key — while the desktop's
+    /// shortcut portal is asked for it, with a word on its dialog — or the
+    /// binding to make.
+    fn welcome_summon_row(&self) -> String {
+        match &self.summon_shortcut {
+            SummonShortcut::Asking(key) => crate::welcome_summon_asked(key),
+            _ => crate::welcome_summon(self.summon_key_shown().as_deref()),
+        }
     }
 
     /// The Settings / palette "Launch at login" toggle: write or remove the login
@@ -3303,21 +3359,27 @@ impl App {
 
     /// Register the global summon hotkey (`summon_hotkey`) and forward its presses
     /// to the event loop as `ToggleVisibility`. An invalid hotkey string falls back
-    /// to F9 and a registration failure is reported in-app — except where it is the
-    /// expected state (a Wayland session, which binds `jetty --toggle` instead).
-    /// No grab at all with `summon_hotkey = "none"`, nor for a Wayland window.
+    /// to F9 and a registration failure is reported in-app. No grab at all with
+    /// `summon_hotkey = "none"`, nor for a Wayland window: it asks the desktop's
+    /// GlobalShortcuts portal to bind the key instead (`portal_hotkey`).
     fn start_summon_hotkey(&mut self) {
-        // A Wayland window is summoned through the compositor's binding of
-        // `jetty --toggle`: an X11 grab would reach JeTTY through XWayland,
-        // taking the key from the X11 apps only (an IDE's F9) and doing nothing
-        // in native ones — and start an on-demand XWayland to do it.
+        // A Wayland window is summoned through the desktop's shortcut portal or
+        // the compositor's binding of `jetty --toggle`: an X11 grab would reach
+        // JeTTY through XWayland, taking the key from the X11 apps only (an
+        // IDE's F9) and doing nothing in native ones — and start an on-demand
+        // XWayland to do it.
         let wayland = self
             .window
             .as_deref()
             .is_some_and(|w| jetty_platform::hide_kind(w) == jetty_platform::HideKind::Close);
-        if wayland || crate::config::summon_hotkey_off(&self.summon_hotkey) {
+        if crate::config::summon_hotkey_off(&self.summon_hotkey) {
             // What a reload's notice compares against.
             self.summon_hotkey_registered = Some(self.summon_hotkey.clone());
+            // A reload that names a key asks the portal for it then.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if wayland {
+                self.summon_portal = Some(SummonPortal::Idle);
+            }
             return;
         }
         let proxy = self.proxy.clone();
@@ -3335,6 +3397,15 @@ impl App {
         // The key that grabs — what the help and a reload's notice name.
         let spec = summon_hotkey_name(&self.summon_hotkey).to_string();
         self.summon_hotkey_registered = Some(spec.clone());
+        if wayland {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                self.summon_portal = Some(SummonPortal::Idle);
+                let spec = self.summon_hotkey.clone();
+                self.ask_summon_portal(&spec);
+            }
+            return;
+        }
         // macOS: upstream requires the manager to be created — and kept — on the
         // MAIN thread (here, in `resumed`); registering there is a cheap Carbon
         // call. A background-thread manager (the old code) was documented as
@@ -3370,6 +3441,83 @@ impl App {
                 );
             });
         }
+    }
+
+    /// Ask the desktop's GlobalShortcuts portal to bind `summon_hotkey = spec`
+    /// (Wayland): start the listener for the first key, hand it each edit —
+    /// `"none"` closes the shortcut. Nothing once the portal proved missing.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn ask_summon_portal(&mut self, spec: &str) {
+        let trigger = summon_portal_trigger(spec);
+        let asking = match (self.summon_portal.as_mut(), trigger) {
+            (None | Some(SummonPortal::Unavailable), _) => return,
+            (Some(SummonPortal::Running(listener)), trigger) => {
+                let asking = trigger.is_some();
+                listener.want(trigger);
+                asking
+            }
+            (Some(portal @ SummonPortal::Idle), Some(trigger)) => {
+                let proxy = self.proxy.clone();
+                match crate::portal_hotkey::spawn(trigger, move |r| forward_summon_shortcut(&proxy, r)) {
+                    Some(listener) => {
+                        *portal = SummonPortal::Running(listener);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            (Some(SummonPortal::Idle), None) => false,
+        };
+        self.summon_shortcut = match asking {
+            true => SummonShortcut::Asking(summon_hotkey_name(spec).to_string()),
+            false => SummonShortcut::Unbound,
+        };
+        self.refresh_help_rows();
+    }
+
+    /// A reloaded `summon_hotkey = new` for a Wayland window that asks the
+    /// desktop's shortcut portal: asked again right away, once per edit (an
+    /// invalid value asks for F9, and says so) — `false` where the portal
+    /// takes no part (an X11 grab applies after a restart; no portal).
+    fn summon_portal_reload(&mut self, new: &str, warnings: &mut Vec<String>) -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if matches!(self.summon_portal, Some(SummonPortal::Idle | SummonPortal::Running(_))) {
+            if new != self.summon_hotkey {
+                if let (false, Err(e)) = (crate::config::summon_hotkey_off(new), summon_hotkey_key(new)) {
+                    warnings.push(format!("summon_hotkey {new:?} is invalid ({e}) — using F9"));
+                }
+                self.ask_summon_portal(new);
+            }
+            return true;
+        }
+        let _ = (new, warnings);
+        false
+    }
+
+    /// What the summon key's portal listener reported (Wayland): bound — the
+    /// help and the welcome splash name the key as the desktop does — or not,
+    /// said once, pointing at the compositor binding instead.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn summon_shortcut_reported(&mut self, report: crate::portal_hotkey::Report) {
+        use crate::portal_hotkey::{Failure, Report};
+        match report {
+            Report::Bound(key) => {
+                let key = if key.is_empty() { summon_hotkey_name(&self.summon_hotkey).to_string() } else { key };
+                self.summon_shortcut = SummonShortcut::Bound(key);
+            }
+            Report::Failed(failure) => {
+                if failure == Failure::NoPortal {
+                    self.summon_portal = Some(SummonPortal::Unavailable);
+                }
+                self.summon_shortcut = SummonShortcut::Unbound;
+                let spec = summon_hotkey_name(&self.summon_hotkey).to_string();
+                self.show_config_warnings(&[portal_failure_notice(&spec, failure)]);
+            }
+            // Forwarded as `ToggleVisibility` (`forward_summon_shortcut`).
+            Report::Pressed(_) => return,
+        }
+        self.refresh_help_rows();
+        self.request_main_paint();
     }
 
     /// The in-progress rename as the tab bar's `(tab index, buffer)`, if the
@@ -3860,12 +4008,15 @@ impl App {
         // external edit + a subsequent unrelated Settings change. Said once, so
         // the new key not working yet is no mystery. (The help keeps naming the
         // registered key: `summon_key_shown`.)
-        warnings.extend(summon_hotkey_restart_note(
-            &cfg.summon_hotkey,
-            &self.summon_hotkey,
-            self.summon_hotkey_registered.as_deref(),
-            wayland_session(),
-        ));
+        // A Wayland window asks the desktop's shortcut portal again instead.
+        if !self.summon_portal_reload(&cfg.summon_hotkey, warnings) {
+            warnings.extend(summon_hotkey_restart_note(
+                &cfg.summon_hotkey,
+                &self.summon_hotkey,
+                self.summon_hotkey_registered.as_deref(),
+                wayland_session(),
+            ));
+        }
         self.summon_hotkey = cfg.summon_hotkey.clone();
         self.cfg_show_welcome = cfg.show_welcome;
         // shell: mirror so new tabs spawned after the reload use the edited shell.
@@ -15563,6 +15714,8 @@ impl ApplicationHandler<AppEvent> for App {
                 self.mark_dirty_all();
             }
             AppEvent::FileFound(window, found) => self.file_found(window, found),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            AppEvent::SummonShortcut(report) => self.summon_shortcut_reported(report),
         }
     }
 
@@ -17581,8 +17734,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // The welcome splash's tip names the palette chord as bound.
                 let welcome_tip = if welcome_open { crate::welcome_tip(&self.keymap) } else { String::new() };
                 // …and its Summon row the key JeTTY grabs, or the binding to make.
-                let welcome_summon =
-                    if welcome_open { crate::welcome_summon(self.summon_key_shown().as_deref()) } else { String::new() };
+                let welcome_summon = if welcome_open { self.welcome_summon_row() } else { String::new() };
                 let tab_menu_hints: Vec<String> = if tab_menu.is_some() {
                     tab_menu_labels
                         .iter()
@@ -19382,6 +19534,50 @@ fn summon_hotkey_name(spec: &str) -> &str {
     if summon_hotkey_key(spec).is_ok() || crate::config::summon_hotkey_off(spec) { spec } else { "F9" }
 }
 
+/// The trigger the desktop's shortcut portal is asked for by `summon_hotkey =
+/// spec` (`portal_hotkey::trigger`): `None` for `"none"`; an invalid value
+/// asks for F9, as the X11 grab falls back to it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn summon_portal_trigger(spec: &str) -> Option<String> {
+    if crate::config::summon_hotkey_off(spec) {
+        return None;
+    }
+    let trigger = summon_hotkey_key(spec).ok().and_then(|key| crate::portal_hotkey::trigger(&key));
+    Some(trigger.unwrap_or_else(|| "F9".to_string()))
+}
+
+/// Hand a report of the summon key's portal listener to the event loop: a
+/// press toggles JeTTY as a forwarded `jetty --toggle` does — the portal's
+/// activation token just ahead of it, for the window a Wayland summon opens.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn forward_summon_shortcut(proxy: &EventLoopProxy<AppEvent>, report: crate::portal_hotkey::Report) {
+    let events: Vec<AppEvent> = match report {
+        crate::portal_hotkey::Report::Pressed(token) => {
+            token.map(AppEvent::ActivationToken).into_iter().chain([AppEvent::ToggleVisibility]).collect()
+        }
+        other => vec![AppEvent::SummonShortcut(other)],
+    };
+    for e in events {
+        if proxy.send_event(e).is_err() {
+            break;
+        }
+    }
+}
+
+/// The notice for a summon key the desktop's shortcut portal did not bind
+/// (Wayland): what happened in a few words, then the compositor binding that
+/// works everywhere — the part the pill keeps whole.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn portal_failure_notice(spec: &str, failure: crate::portal_hotkey::Failure) -> String {
+    use crate::portal_hotkey::Failure;
+    let what = match failure {
+        Failure::NoPortal => ": no shortcut portal here",
+        Failure::Declined => " was not bound",
+        Failure::Other => ": the shortcut portal failed",
+    };
+    format!("summon hotkey {spec}{what} — bind `jetty --toggle` in your compositor instead")
+}
+
 /// A Wayland session: apps can't grab keys there (by design), so a global
 /// summon key is a compositor shortcut running `jetty --toggle`. JeTTY makes
 /// no grab for a Wayland window (through XWayland it would reach only the X11
@@ -21020,6 +21216,44 @@ mod hotkey_notice_tests {
         // A macOS hotkey needs no permission (only the media keys' tap does).
         #[cfg(target_os = "macos")]
         assert!(!hotkey_failure_notice("F9", HotkeyFailure::Taken).contains("Accessibility"));
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod summon_portal_tests {
+    use super::{config_pill_text, portal_failure_notice, summon_portal_trigger};
+    use crate::portal_hotkey::Failure;
+
+    #[test]
+    fn a_key_the_portal_did_not_bind_points_at_the_compositor() {
+        for failure in [Failure::NoPortal, Failure::Declined, Failure::Other] {
+            // The default key fits whole; a long chord loses only its cause.
+            let n = portal_failure_notice("F9", failure);
+            assert!(n.chars().count() <= 96, "{failure:?}: {n}");
+            assert!(n.ends_with(" — bind `jetty --toggle` in your compositor instead"), "{n}");
+            let pill = config_pill_text(&[portal_failure_notice("Ctrl+Shift+Alt+Super+F12", failure)]);
+            assert!(pill.ends_with("bind `jetty --toggle` in your compositor instead"), "{failure:?}: {pill}");
+        }
+        assert_eq!(
+            portal_failure_notice("F9", Failure::NoPortal),
+            "summon hotkey F9: no shortcut portal here — bind `jetty --toggle` in your compositor instead"
+        );
+    }
+
+    #[test]
+    fn the_portal_is_asked_for_the_key_the_x11_grab_would_take() {
+        assert_eq!(summon_portal_trigger("F9").as_deref(), Some("F9"));
+        assert_eq!(summon_portal_trigger("Ctrl+Shift+KeyT").as_deref(), Some("CTRL+SHIFT+t"));
+        // An invalid value falls back to F9, as the grab does; "none" asks nothing.
+        assert_eq!(summon_portal_trigger("Hyper+Nope").as_deref(), Some("F9"));
+        assert_eq!(summon_portal_trigger("none"), None);
+        assert_eq!(summon_portal_trigger(""), None);
+    }
+
+    #[test]
+    fn the_welcome_splash_warns_of_the_desktops_dialog() {
+        let row = crate::welcome_summon_asked("F9");
+        assert!(row.starts_with("F9 — ") && row.contains("desktop asks"), "{row}");
     }
 }
 

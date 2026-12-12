@@ -33,6 +33,10 @@ mod runsel;
 /// Command-palette action registry + fuzzy filter. Public so the `jetty-shot`
 /// self-test binary can drive the SAME registry/filter path the app uses.
 pub mod palette;
+/// The summon hotkey on Wayland: the freedesktop GlobalShortcuts portal
+/// (Linux/BSD), its listener thread blocking on the bus.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod portal_hotkey;
 mod shell_integration;
 mod tabmeta;
 mod tabstrip;
@@ -101,6 +105,12 @@ pub fn default_welcome_tip() -> String {
 /// make.
 pub fn welcome_summon(key: Option<&str>) -> String {
     key.map_or_else(|| "bind a key to jetty --toggle".to_string(), str::to_string)
+}
+
+/// [`welcome_summon`] while the desktop's shortcut portal is asked to bind
+/// `key` (Wayland): its dialog may ask to confirm it first.
+pub(crate) fn welcome_summon_asked(key: &str) -> String {
+    format!("{key} — confirm it if your desktop asks")
 }
 
 /// The tab context menu's rows (for `jetty-shot`'s JETTY_SHOT_TAB_MENU).

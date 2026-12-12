@@ -160,7 +160,7 @@ impl Caller {
 
 /// Whether `t` can be an activation token: printable ASCII, no spaces, short
 /// (KWin's are UUIDs). Anything else is dropped, never handed on.
-fn activation_token_ok(t: &str) -> bool {
+pub(crate) fn activation_token_ok(t: &str) -> bool {
     !t.is_empty() && t.len() <= 512 && t.bytes().all(|b| b.is_ascii_graphic())
 }
 

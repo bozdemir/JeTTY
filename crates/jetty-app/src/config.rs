@@ -160,10 +160,11 @@ pub struct Config {
     #[serde(default = "default_launch_at_login")]
     pub launch_at_login: bool,
     /// Global summon hotkey, e.g. "F9" (default), "F12", or "Ctrl+Shift+F12".
-    /// Parsed by `global_hotkey`'s `HotKey::from_str`. `"none"` (or `""`) grabs
-    /// no key: a key bound to `jetty --toggle` summons JeTTY instead — as on
-    /// Wayland, where JeTTY grabs none ([`summon_hotkey_off`]). Config-only (no
-    /// panel UI).
+    /// Parsed by `global_hotkey`'s `HotKey::from_str`. On Wayland JeTTY grabs
+    /// none: it asks the desktop's GlobalShortcuts portal to bind this key
+    /// (`portal_hotkey`). `"none"` (or `""`) grabs and asks for no key: a key
+    /// bound to `jetty --toggle` summons JeTTY instead ([`summon_hotkey_off`]).
+    /// Config-only (no panel UI).
     #[serde(default = "default_summon_hotkey")]
     pub summon_hotkey: String,
     /// Shell to launch. Empty (default) = auto-detect: `$SHELL`, then the
