@@ -207,14 +207,21 @@ fn is_path_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '%')
 }
 
-/// A conservative file path: a run of path-safe chars that CONTAINS a `/`
-/// (absolute, relative, or `~/`) and a name (an alphanumeric — `//`, `./` and
-/// `../` alone are no path, nor is a `//TODO` comment marker), optionally with
-/// a trailing `:line[:col]`
+/// A conservative file path: a [`match_file`] name that CONTAINS a `/`
+/// (absolute, relative, or `~/`) — what reads as a path with no look at the
+/// disk, so hint mode labels no plain word. Returns the end, or `None`.
+fn match_path(chars: &[char], i: usize, limit: usize) -> Option<usize> {
+    let e = match_file(chars, i, limit)?;
+    (e > i + 1 && chars[i..e].contains(&'/')).then_some(e)
+}
+
+/// A file name, with or without a directory: a run of path-safe chars with a
+/// name in it (an alphanumeric — `//`, `./` and `../` alone are no path, nor
+/// is a `//TODO` comment marker), optionally with a trailing `:line[:col]`
 /// (grep/compiler output). Start must be a natural boundary. A path right
 /// after a quote may run to the closing quote, spaces included (Python's
 /// `File "/a b/c.py"`, `ls`'s `'/tmp/a b'`). Returns the end, or `None`.
-fn match_path(chars: &[char], i: usize, limit: usize) -> Option<usize> {
+fn match_file(chars: &[char], i: usize, limit: usize) -> Option<usize> {
     if i > 0 {
         let p = chars[i - 1];
         let ok = p.is_whitespace()
@@ -252,10 +259,7 @@ fn match_path(chars: &[char], i: usize, limit: usize) -> Option<usize> {
     while e > i && matches!(chars[e - 1], '.' | ',' | ')' | ']' | '}' | '>' | ':' | '\'' | '"') {
         e -= 1;
     }
-    if e <= i + 1 {
-        return None;
-    }
-    if !chars[i..e].contains(&'/') || !chars[i..e].iter().any(char::is_ascii_alphanumeric) {
+    if e <= i || !chars[i..e].iter().any(char::is_ascii_alphanumeric) {
         return None;
     }
     if comment_marker(&chars[i..e]) {
@@ -289,6 +293,62 @@ fn match_quoted_path(chars: &[char], i: usize, limit: usize, quote: char) -> Opt
         && body.iter().all(|&c| c == ' ' || is_path_char(c))
         && !comment_marker(body);
     ok.then_some(k)
+}
+
+/// The file name a Ctrl+hover or Ctrl+click at char `idx` of a logical line
+/// points at, as a half-open `(start, end)` char range: `src/main.rs:3:5`,
+/// `./x.py`, `~/notes.md` — and, unlike hint mode's paths, a name with no `/`
+/// (`main.c:12:` from gcc, `grep -n` over `*.rs`, a name in `ls`). Whether it
+/// is a link is the app's call, once it found the file; this only says which
+/// text to look for. `None` on a URL (the URL is the link there) or off any
+/// name. Tokenized left to right like [`scan_line`], so a hover matches what a
+/// scan of the line would: O(N) over the line, run on a hovered-cell change.
+pub fn path_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
+    let n = chars.len();
+    let mut url = crate::url::scan_urls_from(chars, 0);
+    let mut i = 0usize;
+    while i < n && i <= idx {
+        if let Some((s, e)) = url.filter(|&(s, _)| i >= s) {
+            if idx < e {
+                return None;
+            }
+            i = e.max(s + 1);
+            url = crate::url::scan_urls_from(chars, i);
+            continue;
+        }
+        let limit = url.map_or(n, |(s, _)| s);
+        if let Some(e) = match_file(chars, i, limit) {
+            if idx < e {
+                return Some((i, e));
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `text` as `(path, line, column)`: a trailing `:line[:col]` taken off —
+/// `src/main.rs:3:5`, `file.rs:12:` (`grep -n`'s colon after the line kept
+/// out). A line or column of 0, or one too large to be one, is none.
+pub fn split_location(text: &str) -> (&str, Option<u32>, Option<u32>) {
+    let mut rest = text.strip_suffix(':').unwrap_or(text);
+    let mut nums: Vec<&str> = Vec::with_capacity(2);
+    while nums.len() < 2 {
+        let Some(k) = rest.rfind(':') else { break };
+        let digits = &rest[k + 1..];
+        if k == 0 || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        nums.push(digits);
+        rest = &rest[..k];
+    }
+    let num = |s: Option<&&str>| s.and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0);
+    match nums.len() {
+        2 => (rest, num(nums.get(1)), num(nums.first())),
+        _ => (rest, num(nums.first()), None),
+    }
 }
 
 /// Assign short labels to `n` tokens. `n ≤ 26` → single home-row chars in scan
@@ -473,6 +533,75 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, TokenKind::Url);
         assert!(got[0].0.len() > 60);
+    }
+
+    /// The file name `path_at` finds at every index of `s` it covers, or
+    /// `None` at `idx`.
+    fn path_at_str(s: &str, idx: usize) -> Option<String> {
+        let c = cs(s);
+        path_at(&c, idx).map(|(a, b)| c[a..b].iter().collect())
+    }
+
+    #[test]
+    fn path_at_takes_the_location_compilers_and_grep_print() {
+        for (line, want) in [
+            ("  --> src/main.rs:3:5", "src/main.rs:3:5"),
+            ("src/lib.rs:12:5: error: oops", "src/lib.rs:12:5"),
+            ("main.c:12: warning", "main.c:12"),
+            ("file.rs:12:", "file.rs:12"),
+            ("at Object.<anonymous> (/home/u/app.js:7:13)", "/home/u/app.js:7:13"),
+            ("see ~/notes.md.", "~/notes.md"),
+            ("  File \"/tmp/a b/c.py\", line 3", "/tmp/a b/c.py"),
+            ("Makefile", "Makefile"),
+        ] {
+            let at = line.find(want).unwrap_or_else(|| panic!("{line}"));
+            let span = at..at + want.chars().count();
+            for i in span.clone() {
+                assert_eq!(path_at_str(line, i).as_deref(), Some(want), "{line:?} @ {i}");
+            }
+            assert_ne!(path_at_str(line, span.end).as_deref(), Some(want), "{line:?} past the end");
+        }
+    }
+
+    #[test]
+    fn path_at_leaves_urls_and_non_names_alone() {
+        let line = "get https://x.io/a/b.rs:3 or a/b.rs:3";
+        for i in 4..25 {
+            assert_eq!(path_at_str(line, i), None, "inside the URL @ {i}");
+        }
+        assert_eq!(path_at_str(line, 30).as_deref(), Some("a/b.rs:3"));
+        // Off any name: spaces, punctuation, separators-only runs, a comment marker.
+        assert_eq!(path_at_str("a  b", 1), None);
+        assert_eq!(path_at_str("x ... y", 3), None);
+        assert_eq!(path_at_str("// ../", 1), None);
+        assert_eq!(path_at_str("//TODO later", 3), None);
+        assert_eq!(path_at_str("abc", 99), None, "past the line");
+        // The colon after a word is no location: `error:` is `error`.
+        assert_eq!(path_at_str("error: boom", 2).as_deref(), Some("error"));
+    }
+
+    #[test]
+    fn split_location_takes_line_and_column_off() {
+        assert_eq!(split_location("src/main.rs:3:5"), ("src/main.rs", Some(3), Some(5)));
+        assert_eq!(split_location("src/main.rs:3"), ("src/main.rs", Some(3), None));
+        assert_eq!(split_location("file.rs:12:"), ("file.rs", Some(12), None));
+        assert_eq!(split_location("file.rs"), ("file.rs", None, None));
+        assert_eq!(split_location("file.rs:"), ("file.rs", None, None));
+        // Two groups at most, taken from the end.
+        assert_eq!(split_location("a:1:2:3"), ("a:1", Some(2), Some(3)));
+        // Not numbers, a 0, an overflow: no line, the digits still not the name.
+        assert_eq!(split_location("host:port"), ("host:port", None, None));
+        assert_eq!(split_location("f.rs:0:0"), ("f.rs", None, None));
+        assert_eq!(split_location("f.rs:99999999999"), ("f.rs", None, None));
+        // A name that is only a location keeps it.
+        assert_eq!(split_location(":12"), (":12", None, None));
+    }
+
+    #[test]
+    fn hint_paths_still_need_a_slash() {
+        // `path_at` takes bare names; hint mode labels only what reads as a path.
+        assert!(scan("main.c:12: warning Makefile").is_empty());
+        assert_eq!(scan("main/c.rs:12:"), vec![("main/c.rs:12".to_string(), TokenKind::Path)]);
     }
 
     #[test]

@@ -1474,6 +1474,20 @@ pub struct LinkHit {
     /// name any address (or none), so the app shows `uri` before a click
     /// opens it. Never set for a plain-text URL — that text IS the target.
     pub hidden_target: bool,
+    /// For a file name ([`Terminal::path_at`], whose `uri` is the name as
+    /// printed): the local file it names, once the app found it — `None`
+    /// from the terminal, and for every URL.
+    pub file: Option<FileTarget>,
+}
+
+/// A local file a link names: the file found on disk (an absolute path) and
+/// the line and column of a `path:line:col` reference
+/// ([`crate::hints::split_location`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTarget {
+    pub path: std::path::PathBuf,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
 }
 
 impl Terminal {
@@ -5470,13 +5484,35 @@ impl Terminal {
             }
             let uri = link.uri().to_string();
             let hidden_target = text.trim() != uri;
-            return Some(LinkHit { uri, spans, hidden_target });
+            return Some(LinkHit { uri, spans, hidden_target, file: None });
         }
 
         // Plain-text branch: the URL in the logical line around the cell.
-        let (start_line, chars, s, e) = self.plain_url_chars(pt)?;
+        self.line_match_at(pt, crate::url::find_url_at)
+    }
+
+    /// The file name at the given 0-based viewport cell, for the app to look
+    /// for on disk: `src/main.rs:3:5`, `~/notes.md`, `main.c:12:`
+    /// ([`crate::hints::path_at`] over the logical line around the cell, read
+    /// like [`Terminal::link_at`]'s plain URLs). `uri` is the name as printed;
+    /// `None` on an OSC 8 hyperlink or a URL — those are `link_at`'s.
+    pub fn path_at(&self, viewport_line: usize, col: usize) -> Option<LinkHit> {
+        let viewport_line = viewport_line.min(self.rows.saturating_sub(1));
+        let col = col.min(self.cols.saturating_sub(1));
+        let pt = viewport_to_point(self.term.grid().display_offset(), Point::new(viewport_line, Column(col)));
+        if self.term.grid()[pt].hyperlink().is_some() {
+            return None;
+        }
+        self.line_match_at(pt, crate::hints::path_at)
+    }
+
+    /// What `find` matches in the logical line around buffer point `pt`
+    /// ([`Terminal::logical_line_match`]), with its viewport underline spans:
+    /// the char range mapped back to cells, visible rows only.
+    fn line_match_at(&self, pt: Point, find: fn(&[char], usize) -> Option<(usize, usize)>) -> Option<LinkHit> {
+        let display_offset = self.term.grid().display_offset();
+        let (start_line, chars, s, e) = self.logical_line_match(pt, find)?;
         let uri: String = chars[s..e].iter().collect();
-        // Map the char range back to viewport spans, keeping only visible rows.
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();
         for i in s..e {
             let term_line = start_line + (i / self.cols) as i32;
@@ -5490,12 +5526,13 @@ impl Terminal {
                 }
             }
         }
-        Some(LinkHit { uri, spans, hidden_target: false })
+        Some(LinkHit { uri, spans, hidden_target: false, file: None })
     }
 
-    /// The plain-text URL covering buffer point `pt`, as `(first row of its
-    /// logical line, that line's chars, start, end)`: chars `start..end` are the
-    /// URL, char `i` is the cell `(first + i / cols, i % cols)`. The logical
+    /// What `find` (a plain-text URL, a file name) matches covering buffer
+    /// point `pt`, as `(first row of its logical line, that line's chars,
+    /// start, end)`: chars `start..end` are the match, char `i` is the cell
+    /// `(first + i / cols, i % cols)`. The logical
     /// (unwrapped) line is assembled around `pt` — a row continues onto the
     /// next when ITS last cell carries WRAPLINE — at most
     /// [`crate::url::MAX_WRAP_WALK`] rows each way, exactly `cols` chars per row
@@ -5503,7 +5540,11 @@ impl Terminal {
     /// and char indices stay aligned — and so are cells the user cannot see
     /// ([`Unseen`]): `https://good.example` followed by a concealed
     /// `@evil.example` is a link to good.example, as it reads.
-    fn plain_url_chars(&self, pt: Point) -> Option<(i32, Vec<char>, usize, usize)> {
+    fn logical_line_match(
+        &self,
+        pt: Point,
+        find: fn(&[char], usize) -> Option<(usize, usize)>,
+    ) -> Option<(i32, Vec<char>, usize, usize)> {
         let grid = self.term.grid();
         let last_col = Column(self.cols - 1);
         let wrapped = |l: i32| grid[Line(l)][last_col].flags.contains(Flags::WRAPLINE);
@@ -5540,14 +5581,14 @@ impl Terminal {
             }
         }
         let idx = (pt.line.0 - start_line) as usize * self.cols + pt.column.0;
-        let (s, e) = crate::url::find_url_at(&chars, idx)?;
+        let (s, e) = find(&chars, idx)?;
         Some((start_line, chars, s, e))
     }
 
     /// The plain-text URL covering buffer point `pt`, as its first and last
     /// cells (inclusive).
     fn plain_url_range(&self, pt: Point) -> Option<(Point, Point)> {
-        let (first, _, s, e) = self.plain_url_chars(pt)?;
+        let (first, _, s, e) = self.logical_line_match(pt, crate::url::find_url_at)?;
         let cell = |i: usize| Point::new(Line(first + (i / self.cols) as i32), Column(i % self.cols));
         Some((cell(s), cell(e - 1)))
     }
@@ -8001,6 +8042,24 @@ mod tests {
         // Exactly the 8 label cells ("click me"), nothing after the OSC close.
         assert_eq!(hit.spans, vec![(0, 0, 7)]);
         assert!(t.link_at(0, 10).is_none(), "'plain' carries no link");
+    }
+
+    #[test]
+    fn path_at_names_the_file_under_the_cell_never_a_link() {
+        let mut t = Terminal::new(20, 5);
+        // 20 cols: the location wraps onto the second row.
+        t.feed(b"err: src/deep/mod.rs:12:5\r\n");
+        t.feed(b"\x1b]8;;https://example.com\x1b\\a/b.rs\x1b]8;;\x1b\\ https://x.io/c.rs");
+        let hit = t.path_at(1, 2).expect("the wrapped name");
+        assert_eq!(hit.uri, "src/deep/mod.rs:12:5");
+        assert_eq!(hit.spans, vec![(0, 5, 19), (1, 0, 4)]);
+        assert_eq!((hit.hidden_target, &hit.file), (false, &None), "the app finds the file");
+        assert_eq!(t.path_at(0, 6), Some(hit));
+        assert!(t.link_at(0, 6).is_none(), "a name is no URL");
+        // An OSC 8 link's text, a URL: those are link_at's.
+        assert!(t.path_at(2, 1).is_none());
+        assert!(t.path_at(2, 16).is_none());
+        assert!(t.link_at(2, 16).is_some());
     }
 
     /// `text` inside an OSC 8 link with these params and URI.

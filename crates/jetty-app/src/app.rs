@@ -21346,6 +21346,7 @@ mod url_open_tests {
             uri: "https://evil.example/x".into(),
             spans: vec![(0, 0, 4)],
             hidden_target,
+            file: None,
         };
         let ctrl = ModifiersState::CONTROL;
         assert_eq!(link_target_preview(&ctrl, Some(&hit(true))).as_deref(), Some("https://evil.example/x"));
@@ -21357,6 +21358,7 @@ mod url_open_tests {
             uri: format!("https://good.example:443-login-{}@evil.example/", "a".repeat(300)),
             spans: vec![(0, 0, 4)],
             hidden_target: true,
+            file: None,
         };
         assert_eq!(link_target_preview(&ctrl, Some(&spoof)).as_deref(), Some("https://…@evil.example/"));
     }
