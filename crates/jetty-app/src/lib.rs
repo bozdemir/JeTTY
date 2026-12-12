@@ -616,7 +616,9 @@ pub fn run() {
                  Bind `jetty --toggle` to a key in your compositor to summon from anywhere.\n\
                  Settings: Ctrl+, or Ctrl+Shift+O · Command palette: Ctrl+Shift+P\n\
                  Config: {config} (another dir: set JETTY_CONFIG_DIR)\n\
-                 Shell integration (prompt marks, Ctrl+Shift+Z/X jump, Run & Notify). Add to your rc file:\n\
+                 Shell integration (prompt marks, Ctrl+Shift+Z/X jump, Run & Notify) is automatic in the\n\
+                 zsh, bash and fish JeTTY starts (shell_integration = \"off\" in the config turns it off).\n\
+                 For a shell JeTTY didn't start (nested, ssh, tmux), add to your rc file:\n\
                  \x20 zsh:  {zsh}\n\
                  \x20 bash: {bash}\n\
                  \x20 fish: {fish}\n\

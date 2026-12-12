@@ -21,8 +21,8 @@ change.
 - **Live.** Saving the file — or a theme file — applies it within a moment, no
   restart. The exceptions are marked below: `summon_hotkey` (the global hotkey is
   registered once; a reload says so — on Wayland it is asked again), turning `hot_reload` back on, and
-  `show_welcome` (it is about the next launch). `shell` applies to tabs opened
-  after the change.
+  `show_welcome` (it is about the next launch). `shell` and
+  `shell_integration` apply to tabs opened after the change.
 - **Forgiving.** A problem never resets your other settings. A value of the wrong
   type (`opacity = "0.9"`), a word a key does not know (`window_mode = "dropdwn"`)
   or an unknown key (`fontsize`) is reported — with the closest valid spelling,
@@ -120,6 +120,7 @@ Names of fonts and themes are matched in any letter case, and a theme by its id
 | Key | Default | What it does |
 |---|---|---|
 | `shell` | `""` | The shell to run. `""` = `$SHELL`, then your login shell, then `/bin/bash`; or an absolute path such as `"/usr/bin/fish"`. Applies to new tabs. A tab opened with a command (`jetty -e htop`) runs that instead, its `$SHELL` naming this shell. |
+| `shell_integration` | `"auto"` | Shell integration (prompt marks, failed-command markers, prompt jump, Run & Notify, Copy Output) with no line in your rc file: `"auto"` has the zsh, bash or fish a tab starts load JeTTY's integration itself — after your own startup files, which run as they always do and are never edited (zsh through `ZDOTDIR`, bash through POSIX mode's `$ENV`, fish through `XDG_DATA_DIRS`, each put back at once so nothing the shell starts inherits them). It stands down where your rc line loaded it already or powerlevel10k emits the marks itself, and adds nothing to fish 4, which marks its prompts itself. `"off"` leaves it to the rc line `jetty --help` prints — still the way for a shell JeTTY didn't start (a nested shell, ssh, tmux). Other shells, `sh`, a bash already in POSIX mode and macOS's own `/bin/bash` are never touched. Applies to new tabs. |
 | `scrollback_lines` | `10000` | History kept per tab, in lines, `100`–`100000`. |
 | `kitty_keyboard` | `true` | Offer the kitty keyboard protocol to programs that ask for it (unambiguous keys: Ctrl+I ≠ Tab, key releases). `false` turns it off in every tab. |
 | `osc52_allow_paste` | `false` | Let programs — a remote host over SSH too — READ your clipboard with OSC 52. Copying through OSC 52 always works; reading is off because it can leak whatever is on the clipboard. A program that asks anyway gets an empty clipboard back, so it never hangs waiting for an answer (nvim's OSC 52 paste waited 10 s). |
@@ -132,8 +133,9 @@ Names of fonts and themes are matched in any letter case, and a theme by its id
 
 ## Notifications
 
-Run & Notify needs shell integration (`jetty --help` prints the line for your
-shell's rc file); without it no command is ever notified about. Programs can
+Run & Notify needs shell integration — automatic for zsh, bash and fish
+(`shell_integration`), else the line `jetty --help` prints for your shell's rc
+file; without it no command is ever notified about. Programs can
 also ask for a notification themselves — `OSC 9`, `OSC 777 ; notify` and
 kitty's `OSC 99` — with no shell integration. And any tab can be watched: its
 right-click menu (or the palette) has **Notify on Activity** — its next
