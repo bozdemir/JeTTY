@@ -33,8 +33,7 @@ pub const MIN_SETTINGS_SIZE: (f64, f64) = (200.0, 200.0);
 /// finds the entry — the icon, the pinned launcher the window belongs to.
 /// Without it Wayland windows had no app id at all, and X11 took the class
 /// from the binary's file name: `JeTTY-0.29.0-x86_64.AppImage` for the
-/// AppImage.
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+/// AppImage. The app id JeTTY gives the desktop's portals too.
 pub const APP_ID: &str = "jetty";
 
 /// Give `attrs` JeTTY's [`APP_ID`]. winit keeps ONE name for both backends, so
