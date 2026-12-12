@@ -172,6 +172,21 @@ pub struct Config {
     /// your login shell is bash but you live in another shell. Config-only.
     #[serde(default = "default_shell")]
     pub shell: String,
+    /// The editor a Ctrl+clicked file name (`src/main.rs:3:5`) opens in: a
+    /// command with `{file}`, `{line}` and `{col}` in it —
+    /// `"nvim +{line} {file}"`, `"code --goto {file}:{line}:{col}"` — split
+    /// into words once (`'…'` / `"…"` keep a space) and run as given: no
+    /// shell, and the file name is one word whatever it holds. Without
+    /// `{file}`, the file comes last, after a known editor's line syntax
+    /// (`"nvim"` → `nvim +12 <file>`). Empty (default): `$VISUAL`, then
+    /// `$EDITOR`, in a new tab; with neither, the platform opener shows the
+    /// file. See `crate::editor`.
+    #[serde(default)]
+    pub editor: String,
+    /// Whether `editor` runs in a new tab (default `true`: a terminal editor)
+    /// or on its own (`false`: a GUI editor such as VS Code).
+    #[serde(default = "default_editor_in_tab")]
+    pub editor_in_tab: bool,
     /// Tab-bar position: "top" (default) or "bottom". Orthogonal to
     /// `window_mode` — usable in Center, Dropdown and Fullscreen modes alike.
     #[serde(default = "default_tab_bar_position")]
@@ -692,6 +707,10 @@ impl<'de> Deserialize<'de> for SummonMonitor {
 
 fn default_shell() -> String {
     String::new()
+}
+
+fn default_editor_in_tab() -> bool {
+    true
 }
 
 fn default_summon_effect() -> String {
@@ -1249,6 +1268,8 @@ impl Default for Config {
             launch_at_login: default_launch_at_login(),
             summon_hotkey: default_summon_hotkey(),
             shell: default_shell(),
+            editor: String::new(),
+            editor_in_tab: default_editor_in_tab(),
             tab_bar_position: default_tab_bar_position(),
             scrollback_lines: default_scrollback_lines(),
             show_welcome: default_show_welcome(),
@@ -2706,6 +2727,8 @@ mod tests {
             launch_at_login: false,
             summon_hotkey: "F12".to_string(),
             shell: "/usr/bin/zsh".to_string(),
+            editor: "code --goto {file}:{line}:{col}".to_string(),
+            editor_in_tab: false,
             tab_bar_position: "bottom".to_string(),
             scrollback_lines: 25_000,
             show_welcome: false,
@@ -2798,6 +2821,8 @@ mod tests {
             launch_at_login: true,
             summon_hotkey: "F9".to_string(),
             shell: String::new(),
+            editor: String::new(),
+            editor_in_tab: true,
             tab_bar_position: "bottom".to_string(),
             scrollback_lines: 10_000,
             show_welcome: true,

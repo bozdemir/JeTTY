@@ -1,5 +1,6 @@
 //! Opening a link (a Ctrl+click, a hint's Alt) with the platform opener:
-//! `xdg-open` (OS-level, never DE-specific) or macOS's `open`.
+//! `xdg-open` (OS-level, never DE-specific) or macOS's `open` — and a file
+//! in a GUI editor (`editor_in_tab = false`), started the same way.
 //!
 //! The opener starts with a clean environment — none of the variables of
 //! JeTTY's own launch the shells never see either (a launch token addressed
@@ -8,6 +9,8 @@
 //! focus-stealing prevention then lets the browser come to the front instead
 //! of opening it behind JeTTY (Wayland gives a program no other way to).
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -39,20 +42,42 @@ impl Opener {
     /// starts once its token is in (or after [`TOKEN_WAIT`]) and is reaped
     /// there, so it never zombies.
     pub fn open(&mut self, window: &winit::window::Window, url: &str) {
+        self.launch(window, vec![OPENER.into(), url.into()], None);
+    }
+
+    /// Show the local file `path` (an absolute path) for a click in `window`:
+    /// on macOS in the default text editor (`open -t` — an app or a
+    /// `.command` script is never run), elsewhere with `xdg-open` (the caller
+    /// keeps it from a file it could run: `editor::opener_refusal`).
+    pub fn open_file(&mut self, window: &winit::window::Window, path: &Path) {
+        let mut argv: Vec<OsString> = vec![OPENER.into()];
+        if cfg!(target_os = "macos") {
+            argv.push("-t".into());
+        }
+        argv.push(path.into());
+        self.launch(window, argv, None);
+    }
+
+    /// Run `argv` (a program and its arguments, exec'd as given — no shell)
+    /// for a click in `window` as [`Opener::open`] runs the opener: off the
+    /// UI thread once its activation token is in, from `cwd` (`/` when
+    /// `None`), reaped there.
+    pub fn launch(&mut self, window: &winit::window::Window, argv: Vec<OsString>, cwd: Option<PathBuf>) {
+        let Some(program) = argv.first().map(|p| p.to_string_lossy().into_owned()) else { return };
         self.waiting.retain(|w| w.since.elapsed() < TOKEN_WAIT);
         let token = self.request_token(window);
-        let url = url.to_owned();
+        let name = program.clone();
         let started = std::thread::Builder::new().name("jetty-open".into()).spawn(move || {
             let token = token.and_then(|t| t.recv_timeout(TOKEN_WAIT).ok());
-            match command(&url, token.as_deref()).spawn() {
+            match command(&argv, cwd.as_deref(), token.as_deref()).spawn() {
                 Ok(mut child) => {
                     let _ = child.wait();
                 }
-                Err(e) => eprintln!("jetty: failed to spawn {OPENER} for URL: {e}"),
+                Err(e) => eprintln!("jetty: failed to spawn {name}: {e}"),
             }
         });
         if let Err(e) = started {
-            eprintln!("jetty: failed to spawn {OPENER} for URL: {e}");
+            eprintln!("jetty: failed to spawn {program}: {e}");
         }
     }
 
@@ -85,12 +110,17 @@ impl Opener {
     }
 }
 
-/// The opener's command for `url`, with the activation `token` of the click
+/// The command for `argv` (the opener and its URL, an editor and its file)
+/// from `cwd` (`/` when `None`), with the activation `token` of the click
 /// when there is one — under both names, as winit's `set_activation_token_env`
 /// sets it: `XDG_ACTIVATION_TOKEN` (Wayland), `DESKTOP_STARTUP_ID` (X11).
-fn command(url: &str, token: Option<&str>) -> Command {
-    let mut cmd = Command::new(OPENER);
-    cmd.arg(url).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+fn command(argv: &[OsString], cwd: Option<&Path>, token: Option<&str>) -> Command {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd.unwrap_or(Path::new("/")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     for key in jetty_core::uninherited_env() {
         cmd.env_remove(key);
     }
@@ -102,8 +132,12 @@ fn command(url: &str, token: Option<&str>) -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::command;
-    use std::ffi::OsStr;
+    use super::{command, OPENER};
+    use std::ffi::{OsStr, OsString};
+
+    fn opener(url: &str) -> Vec<OsString> {
+        vec![OPENER.into(), url.into()]
+    }
 
     /// What `cmd` does to `var`: `None` = inherited as is, `Some(None)` =
     /// removed, `Some(Some(v))` = set to `v`.
@@ -113,7 +147,7 @@ mod tests {
 
     #[test]
     fn the_opener_never_inherits_jettys_launch_variables() {
-        let cmd = command("https://example.com", None);
+        let cmd = command(&opener("https://example.com"), None, None);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new("https://example.com")]);
         // A token addressed to JeTTY's first window, the AppImage runtime's own
         // variables: removed, like from the shells.
@@ -126,9 +160,19 @@ mod tests {
 
     #[test]
     fn the_opener_gets_the_fresh_token_of_the_click() {
-        let cmd = command("https://example.com", Some("tok-123"));
+        let cmd = command(&opener("https://example.com"), None, Some("tok-123"));
         assert_eq!(env_of(&cmd, "XDG_ACTIVATION_TOKEN"), Some(Some(OsStr::new("tok-123"))));
         assert_eq!(env_of(&cmd, "DESKTOP_STARTUP_ID"), Some(Some(OsStr::new("tok-123"))));
         assert_eq!(env_of(&cmd, "APPIMAGE"), Some(None));
+    }
+
+    #[test]
+    fn an_editor_runs_as_given_from_its_directory_with_the_same_clean_env() {
+        let argv: Vec<OsString> = ["code", "--goto", "/a b/c.rs:3:5"].iter().map(OsString::from).collect();
+        let cmd = command(&argv, Some(std::path::Path::new("/proj")), None);
+        assert_eq!(cmd.get_program(), OsStr::new("code"));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new("--goto"), OsStr::new("/a b/c.rs:3:5")]);
+        assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new("/proj")));
+        assert_eq!(env_of(&cmd, "DESKTOP_STARTUP_ID"), Some(None));
     }
 }
