@@ -343,12 +343,15 @@ const KBD_STACK_MAX: u16 = 128;
 /// the stack below it belongs to the shell — and whether the active flags were
 /// replaced in place (`CSI = … u`, no push). `provisional` = opened at a prompt
 /// (`A`) because the shell may never send a command-start `C`: it is only
-/// undone by a `D` (a command did run), never by the next `A` alone.
+/// undone by a `D` (a command did run), never by the next `A` alone. With it,
+/// whether color-scheme reports (mode 2031) were on: they type into the shell
+/// as keys do.
 #[derive(Clone, Copy, Debug)]
 struct KbdWindow {
     floor: u16,
     set: bool,
     provisional: bool,
+    color_reports: bool,
 }
 
 /// Peek at `rest` (the bytes right after `ESC [`) for an [`IsolatedSeq`]. An SGR
@@ -1921,7 +1924,7 @@ impl Terminal {
 
     /// Drop every keyboard / mouse mode a program may have left behind — the
     /// kitty keyboard flag stacks of BOTH screens, mouse reporting and its
-    /// encodings, focus reporting and bracketed paste — without touching the
+    /// encodings, focus and color-scheme reports and bracketed paste — without touching the
     /// screen, the scrollback or the cursor. The way out when a program died
     /// with them on (Ctrl+C sent as `\e[99;5u`, clicks typed as escape codes),
     /// e.g. a TUI killed on the alternate screen, where no prompt mark can
@@ -1949,6 +1952,7 @@ impl Terminal {
         }
         self.vt.mouse_x10 = false;
         self.vt.mouse_urxvt = false;
+        self.color_reports.store(false, Ordering::Relaxed);
     }
 
     /// Drop what a program that EXITED left on, before another one starts in
@@ -3229,6 +3233,11 @@ impl Terminal {
         if w.provisional && !end_of_command {
             return;
         }
+        // tmux on a dropped ssh, a killed nvim: every theme change then typed
+        // `997;1n` at the prompt.
+        if !w.color_reports {
+            self.color_reports.store(false, Ordering::Relaxed);
+        }
         let depth = self.kbd_depth[0];
         let extra = depth.saturating_sub(w.floor);
         if self.kitty_keyboard && (extra > 0 || w.set) {
@@ -3242,7 +3251,8 @@ impl Terminal {
 
     /// Start a keyboard save point at the current primary stack depth.
     fn open_kbd_window(&mut self, provisional: bool) {
-        self.kbd_window = Some(KbdWindow { floor: self.kbd_depth[0], set: false, provisional });
+        let color_reports = self.color_reports();
+        self.kbd_window = Some(KbdWindow { floor: self.kbd_depth[0], set: false, provisional, color_reports });
     }
 
     /// Whether any row-anchored state exists — the only time the scanner pays to
@@ -3775,6 +3785,12 @@ impl Terminal {
         // screen it really is on.
         self.apply_pending_sync();
         if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            // A command that ends here left the alternate screen on (a tmux whose
+            // ssh dropped) — and, it may be, color-scheme reports, which type
+            // into the shell all by themselves.
+            if letter == b'D' && self.kbd_window.is_none_or(|w| !w.color_reports) {
+                self.color_reports.store(false, Ordering::Relaxed);
+            }
             return;
         }
         let abs = self.abs_top + self.term.grid().cursor.point.line.0 as i64;
@@ -13197,6 +13213,38 @@ mod tests {
         assert_eq!((t.kbd_depth, t.kitty_keyboard_flags()), ([0, 0], 0));
         t.feed(b"\x1b[>1u");
         assert_eq!(t.kbd_depth, [0, 0], "ignored while the protocol is off");
+    }
+
+    #[test]
+    fn color_reports_a_dead_program_left_on_end_with_it() {
+        // tmux asks for color-scheme reports (mode 2031). Killed, or cut off with
+        // its ssh, it never turns them off, and every theme change then typed
+        // `997;1n` at the prompt.
+        let mut t = Terminal::new(40, 5);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ssh box\r\n\x1b]133;C\x07\x1b[?2031h");
+        assert!(t.color_reports(), "while it runs");
+        t.feed(b"\x1b]133;D;255\x07\x1b]133;A\x07$ ");
+        assert!(!t.color_reports());
+        // Nor when it leaves its alternate screen behind.
+        t.feed(b"ssh box\r\n\x1b]133;C\x07\x1b[?1049h\x1b[?2031h");
+        t.feed(b"\x1b]133;D;255\x07\x1b]133;A\x07$ ");
+        assert!(t.alt_screen() && !t.color_reports());
+        t.feed(b"\x1b[?1049l\x1b]133;A\x07$ ");
+        // Without a D, the next prompt ends it.
+        t.feed(b"vi\r\n\x1b]133;C\x07\x1b[?2031h\x1b]133;A\x07$ ");
+        assert!(!t.color_reports());
+        // What the shell asked for itself, while reading a command, stays: across
+        // the command, and across a ^C at the prompt.
+        t.feed(b"\x1b[?2031h\x1b]133;B\x07ls\r\n\x1b]133;C\x07\x1b[?2031h\x1b]133;D;0\x07");
+        assert!(t.color_reports());
+        t.feed(b"\x1b]133;A\x07$ ^C\r\n\x1b]133;A\x07$ ");
+        assert!(t.color_reports());
+        // The way out where no prompt mark tells: Reset Input Modes.
+        t.set_theme(crate::theme::solarized_light());
+        assert_eq!(t.drain_pty_writes(), b"\x1b[?997;2n");
+        t.reset_input_modes();
+        t.set_theme(crate::theme::gruvbox_dark());
+        assert!(t.drain_pty_writes().is_empty(), "nothing typed into the shell");
     }
 
     #[test]
