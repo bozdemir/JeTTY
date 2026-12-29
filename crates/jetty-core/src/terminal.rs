@@ -198,12 +198,27 @@ fn half_cell(cell: &alacritty_terminal::term::cell::Cell) -> Option<char> {
     cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER).then_some(WIDE_SPACER)
 }
 
+/// The combining marks on `cell` that belong to its text (`u` + U+0308 is how
+/// macOS spells the `ü` of a file name): all but those that only hide text.
+fn visible_marks(cell: &alacritty_terminal::term::cell::Cell) -> impl Iterator<Item = char> + '_ {
+    let marks = cell.zerowidth().unwrap_or_default().iter().take(GRAPHEME_MAX_MARKS).copied();
+    marks.filter(|&m| !crate::untrusted::hides_text(m))
+}
+
 /// What a scan for links, file names or hints reads in `cell`: [`half_cell`]'s
 /// marker, which the scans step over, a space for text the user cannot see
 /// ([`Unseen`]: `https://good.example` followed by a concealed `@evil.example`
-/// is a link to good.example, as it reads), else its char.
+/// is a link to good.example, as it reads), [`MARKED`](crate::url::MARKED) for
+/// a character of a name or URL with marks on it, else its char.
 fn scanned_char(cell: &alacritty_terminal::term::cell::Cell, unseen: &mut Unseen<'_>) -> char {
-    half_cell(cell).unwrap_or_else(|| if unseen.hides(cell) { ' ' } else { cell.c })
+    if let Some(half) = half_cell(cell) {
+        return half;
+    }
+    if unseen.hides(cell) {
+        return ' ';
+    }
+    let part = cell.c.is_ascii_graphic() || cell.c.is_alphanumeric();
+    if part && visible_marks(cell).next().is_some() { crate::url::MARKED } else { cell.c }
 }
 
 /// Whether the marks are in ascending `prompt` order (see `Terminal::marks_sorted`).
@@ -5791,23 +5806,28 @@ impl Terminal {
     }
 
     /// The text of `chars[s..e]`, scanned from the logical line whose first row
-    /// is `first`, as it reads: nothing for the other half of a wide char, and
-    /// each char with the marks on its cell (`u` + U+0308 — how macOS spells the
-    /// `ü` of a file name) but for the invisible ones.
+    /// is `first` ([`scanned_char`]), read off its cells: each char with the
+    /// marks on it ([`visible_marks`]), nothing for the other half of a wide
+    /// one, a space where the user sees none.
     fn scanned_text(&self, first: i32, chars: &[char], s: usize, e: usize) -> String {
-        let grid = self.term.grid();
         let mut text = String::with_capacity(e - s);
-        for (i, &c) in chars.iter().enumerate().take(e).skip(s) {
-            if c == WIDE_SPACER {
-                continue;
-            }
-            text.push(c);
-            let cell = &grid[Line(first + (i / self.cols) as i32)][Column(i % self.cols)];
-            if let Some(marks) = cell.zerowidth().filter(|_| cell.c == c) {
-                text.extend(marks.iter().take(GRAPHEME_MAX_MARKS).filter(|&&m| !crate::untrusted::hides_text(m)));
+        for (i, c) in chars.iter().enumerate().take(e).skip(s) {
+            let cell = self.scanned_cell(first, i);
+            match *c {
+                WIDE_SPACER => {}
+                ' ' => text.push(' '),
+                _ => {
+                    text.push(cell.c);
+                    text.extend(visible_marks(cell));
+                }
             }
         }
         text
+    }
+
+    /// The cell char `i` of a scanned logical line starting at row `first` is.
+    fn scanned_cell(&self, first: i32, i: usize) -> &alacritty_terminal::term::cell::Cell {
+        &self.term.grid()[Line(first + (i / self.cols) as i32)][Column(i % self.cols)]
     }
 
     /// The plain-text URL covering buffer point `pt`, as its first and last
@@ -5916,15 +5936,17 @@ impl Terminal {
                     continue; // dedup identical on-screen tokens
                 }
                 let at = (self.abs_top + (gs + (s / self.cols) as i32) as i64, s % self.cols);
+                // Its cells' own chars ([`scanned_char`] may have read another).
+                let read = |i: usize, c: char| if c == crate::url::MARKED { self.scanned_cell(gs, i).c } else { c };
                 // The cell after it: in its logical line, else the next row's first.
-                let next = chars.get(e).copied().unwrap_or_else(|| {
+                let next = chars.get(e).map(|&c| read(e, c)).unwrap_or_else(|| {
                     if ge >= bottom {
                         return ' ';
                     }
                     let cell = &grid[Line(ge + 1)][Column(0)];
                     half_cell(cell).unwrap_or(cell.c)
                 });
-                let cells = chars[s..e].iter().collect();
+                let cells = (s..e).map(|i| read(i, chars[i])).collect();
                 tokens.push(HintToken { text, kind, spans, at, epoch: self.anchor_epoch, cells, next });
                 if tokens.len() >= TOKEN_CAP {
                     break 'lines;
@@ -8498,6 +8520,49 @@ mod tests {
         let hints = t.hint_tokens();
         assert_eq!(hints[1].text, "./o\u{308}dev.pdf", "but no invisible one");
         assert!(t.hint_chip_cell(&hints[0]).is_some());
+    }
+
+    #[test]
+    fn a_link_opens_the_host_it_shows_or_is_none() {
+        // The host is ASCII in the text that OPENS, not only in the cells' base
+        // letters: an accent sent as a mark of its own sits on the letter's cell,
+        // and `goo\u{301}d.example` passed as good.example. Userinfo reads as the
+        // host does. However the URL is taken off the grid, it is no link.
+        let at = |url: &str| {
+            let mut t = Terminal::new(60, 3);
+            t.feed(url.as_bytes());
+            let cells = 0..60;
+            let links: Vec<String> = cells.clone().filter_map(|c| t.link_at(0, c)).map(|h| h.uri).collect();
+            let hints: Vec<String> =
+                t.hint_tokens().into_iter().filter(|h| h.kind == crate::TokenKind::Url).map(|h| h.text).collect();
+            let ranges = cells.filter_map(|c| t.plain_url_range(Point::new(Line(0), Column(c)))).count();
+            (links, hints, ranges)
+        };
+        for url in [
+            "https://goo\u{301}d.example/a",
+            "https://good.example\u{301}/a",
+            "https://good.\u{338}example",
+            "https://good.example:80\u{301}/a",
+            "https://good.example/\u{338}evil.example/a", // the slash that ends it
+            "https:/\u{301}/good.example/a",
+            "https://u\u{308}ser@evil.example/",
+            "https://good.example\u{301}@evil.example/",
+            "https://good.example@evi\u{301}l.example/",
+            "https://go\u{200d}od.example/a", // a joiner is invisible, but opens
+            "https://exämple.com@evil.example/",
+            "https://good.example@exämple.com/",
+        ] {
+            assert_eq!(at(url), (Vec::new(), Vec::new(), 0), "{url:?}");
+        }
+        // After the host a mark belongs to its letter: `ö` typed as o + U+0308,
+        // in the path, the query and the fragment.
+        let url = "https://x.io/o\u{308}dev/ş\u{307}?q=u\u{308}#c\u{327}";
+        let (links, hints, ranges) = at(url);
+        assert_eq!((links.len(), ranges), (25, 25), "hovered on any of its cells");
+        assert!(links.iter().chain(&hints).all(|u| u == url), "{links:?} {hints:?}");
+        assert_eq!(hints.len(), 1);
+        // An invisible character opens nothing: what is left is what shows.
+        assert_eq!(at("https://good\u{200b}.example/a").1, ["https://good.example/a"]);
     }
 
     #[test]

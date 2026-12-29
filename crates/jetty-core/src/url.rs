@@ -49,6 +49,13 @@ pub(crate) fn in_charset(c: char) -> bool {
         )
 }
 
+/// What a character with visible marks on its cell reads as to the scans: a
+/// letter beyond ASCII, whatever it is. It belongs to a path or a file name, but
+/// makes a URL's scheme or authority one that is not ASCII — which the text that
+/// opens, marks included, is not either. That text is read off the cells
+/// (`Terminal::scanned_text`), so which letter stands here does not matter.
+pub(crate) const MARKED: char = 'ö';
+
 /// Whether `c` is a letter or digit of another script than ASCII's, as a name
 /// in a URL's path or on the disk may hold: `Türkiye`, `日本`. Nothing else
 /// beyond ASCII is taken for part of one — a quote, a dash or CJK punctuation
@@ -103,8 +110,9 @@ pub fn find_url_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
     let (start, scheme_len) = (l..=idx)
         .rev()
         .find_map(|p| scheme_len_at(chars, p).map(|n| (p, n)))?;
-    // The host is ASCII. A wide letter right after it is the next word (CJK
-    // writes no space); any other one is part of the name, which then is no
+    // The authority is ASCII, its user part included. A wide letter right after
+    // it is the next word (CJK writes no space); any other one, or a mark on one
+    // of its characters ([`MARKED`]), is part of the name, which then is no
     // link at all: cut there it was another host (`https://bücher.de` opened
     // `https://b`), and whole it may only look like the one it seems to be.
     let mut host = (start + scheme_len..r).take_while(|&k| !matches!(chars[k], '/' | '?' | '#'));
