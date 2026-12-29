@@ -4950,10 +4950,19 @@ impl App {
         tab_close_effect(self.tabs.len(), !self.detached.is_empty(), self.close_last_tab)
     }
 
-    /// The main window ran out of tabs with no detached window left (its last
-    /// tab closed, or the shell in it exited): quit — or, with
-    /// `close_last_tab = "hide"`, hide and stay resident with no tab, no
-    /// shell and no timer until the next summon opens a fresh tab
+    /// Whether a detached window's tab comes back into the main window when
+    /// that runs out of tabs: exiting would drop every `DetachedWindow` and
+    /// silently SIGKILL their shells mid-job. With `close_last_tab = "hide"`
+    /// nothing exits: they stay where the user put them (a hidden JeTTY popped
+    /// up and swallowed one).
+    fn takes_back_detached(&self) -> bool {
+        !self.detached.is_empty() && self.close_last_tab == crate::config::CloseLastTab::Quit
+    }
+
+    /// The main window ran out of tabs (its last tab closed, or the shell in it
+    /// exited) and takes no detached one back: quit — or, with
+    /// `close_last_tab = "hide"`, hide and stay resident with no tab of its own
+    /// and no timer until the next summon opens a fresh tab
     /// (`set_visibility_by`).
     fn out_of_tabs(&mut self, event_loop: &ActiveEventLoop) {
         if self.close_last_tab == crate::config::CloseLastTab::Quit {
@@ -4978,10 +4987,9 @@ impl App {
     }
 
     /// Close tab `i` (its PtySession Drop kills the child). Fix up `active`. If
-    /// no tabs remain ANYWHERE (main window or detached), JeTTY quits or hides
-    /// (`out_of_tabs`); when detached windows still hold live shells, the first
-    /// detached tab is pulled back into the main window instead — exiting would
-    /// drop every `DetachedWindow` and silently SIGKILL their shells mid-job.
+    /// none remains in the main window, JeTTY quits or hides (`out_of_tabs`) —
+    /// or, about to quit with detached windows still holding live shells, pulls
+    /// the first detached tab back instead (`takes_back_detached`).
     fn close_tab(&mut self, i: usize, event_loop: &ActiveEventLoop) {
         if i >= self.tabs.len() {
             return;
@@ -4994,7 +5002,7 @@ impl App {
         }
         let opened_from = self.tabs.remove(i).opened_from;
         if self.tabs.is_empty() {
-            if self.detached.is_empty() {
+            if !self.takes_back_detached() {
                 self.out_of_tabs(event_loop);
                 return;
             }
@@ -10413,10 +10421,10 @@ impl App {
         }
         self.drop_stale_tab_refs();
         if self.tabs.is_empty() {
-            // Quit or hide only when NO tabs exist anywhere: while detached
-            // windows hold live shells, adopt the first detached tab into the
-            // main window instead (its window closes; the shell keeps running).
-            if self.detached.is_empty() {
+            // Never quit while detached windows hold live shells: adopt the
+            // first detached tab into the main window instead (its window
+            // closes; the shell keeps running).
+            if !self.takes_back_detached() {
                 self.out_of_tabs(event_loop);
                 return false;
             }
@@ -15646,8 +15654,9 @@ impl ApplicationHandler<AppEvent> for App {
                 // Yakuake-style; if it was the last tab, close_exited_tabs quits
                 // or hides JeTTY (`out_of_tabs`). The PTY's waiter thread sends
                 // this Wake the moment it reaps the shell, so we react at once
-                // (no polling tick).
-                if !self.close_exited_tabs(exited, event_loop) {
+                // (no polling tick). Hidden without a tab, it goes on below for
+                // the detached windows.
+                if !self.close_exited_tabs(exited, event_loop) && event_loop.exiting() {
                     return;
                 }
                 // Output rotated the scrollback under the open search: its
@@ -19395,9 +19404,9 @@ fn tabless_window_event(event: &WindowEvent) -> bool {
 }
 
 /// What closing one of the main window's `tabs` tabs does: just the tab —
-/// unless it is the last one and no detached window (`detached_left`) would
-/// be pulled back in its place; then JeTTY quits with it or, with
-/// `close_last_tab = "hide"`, hides (`App::out_of_tabs`).
+/// unless it is the last one; then JeTTY hides with `close_last_tab = "hide"`,
+/// else quits, or pulls a detached window's tab (`detached_left`) back in its
+/// place (`App::out_of_tabs`, `App::takes_back_detached`).
 fn tab_close_effect(
     tabs: usize,
     detached_left: bool,
@@ -19406,9 +19415,10 @@ fn tab_close_effect(
     use crate::config::CloseLastTab;
     use jetty_render::TabCloseEffect as E;
     match close_last_tab {
-        _ if tabs != 1 || detached_left => E::Tab,
-        CloseLastTab::Quit => E::Quit,
+        _ if tabs != 1 => E::Tab,
         CloseLastTab::Hide => E::Hide,
+        CloseLastTab::Quit if detached_left => E::Tab,
+        CloseLastTab::Quit => E::Quit,
     }
 }
 
@@ -21165,16 +21175,18 @@ mod close_last_tab_tests {
     use jetty_render::TabCloseEffect as E;
 
     #[test]
-    fn only_the_last_tab_with_no_detached_window_quits_or_hides() {
+    fn the_last_tab_hides_or_quits_and_only_a_quit_takes_a_detached_tab_back() {
         for mode in [Quit, Hide] {
             // Other tabs stay: just this one closes.
             assert_eq!(tab_close_effect(3, false, mode), E::Tab);
             assert_eq!(tab_close_effect(2, true, mode), E::Tab);
-            // A detached window's tab moves back in the last one's place.
-            assert_eq!(tab_close_effect(1, true, mode), E::Tab);
         }
         assert_eq!(tab_close_effect(1, false, Quit), E::Quit);
+        // Quitting would kill the detached windows' shells: one of their tabs
+        // moves back in the last one's place. Hiding leaves them alone.
+        assert_eq!(tab_close_effect(1, true, Quit), E::Tab);
         assert_eq!(tab_close_effect(1, false, Hide), E::Hide);
+        assert_eq!(tab_close_effect(1, true, Hide), E::Hide);
     }
 
     /// The body of the first `fn` whose signature starts with `sig`.
