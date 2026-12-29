@@ -117,9 +117,11 @@ case ":$PATH:" in
   *":$PREFIX/bin:"*) ;;
   *) printf '\033[1;33mnote:\033[0m add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$PREFIX/bin" "$PREFIX/bin" ;;
 esac
-# On Wayland JeTTY grabs no key: the compositor's shortcut summons it.
+# On Wayland the desktop owns global shortcuts: JeTTY asks for F9 through the
+# GlobalShortcuts portal, and without one the compositor must run the toggle.
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-  printf 'Launch it with: \033[1;36mjetty\033[0m   (to summon it from anywhere, bind \033[1;36mjetty --toggle\033[0m to a key in your compositor)\n'
+  printf 'Launch it with: \033[1;36mjetty\033[0m   (press F9 to summon; confirm the key if your desktop asks.\n'
+  printf 'If F9 does nothing, bind \033[1;36mjetty --toggle\033[0m to a key in your compositor)\n'
 else
   printf 'Launch it with: \033[1;36mjetty\033[0m   (press F9 to summon)\n'
 fi

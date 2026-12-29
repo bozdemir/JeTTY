@@ -314,8 +314,8 @@ JeTTY is in active early development and **we're looking for collaborators.** Wh
 
 Great places to jump in right now:
 
-- Native Wayland global shortcut (XDG GlobalShortcuts portal)
-- Multi-monitor awareness & per-monitor dropdown placement
+- A real top-edge Dropdown on Wayland (layer-shell)
+- macOS testing, above all with several monitors
 - More summon effects / themes / visual polish
 - Faster cold start
 - Docs
@@ -324,8 +324,7 @@ Great places to jump in right now:
 
 ## 🗺️ Roadmap
 
-- Native Wayland global shortcut via the XDG GlobalShortcuts portal
-- Multi-monitor awareness
+- A real top-edge Dropdown on Wayland (layer-shell)
 - Faster cold start
 - More summon effects and themes
 
