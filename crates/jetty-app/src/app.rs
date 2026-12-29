@@ -12849,6 +12849,12 @@ impl App {
                                     self.open_link(Surface::Detached(pos), &uri)
                                 }
                                 crate::gridmouse::Press::Selecting => dw.request_paint(),
+                                crate::gridmouse::Press::MoveBack(keys) => {
+                                    if self.click_to_move_cursor {
+                                        write_key_to_pty(&mut dw.tab, &keys, None, true);
+                                    }
+                                    dw.request_paint();
+                                }
                                 _ => {}
                             }
                             return;
@@ -13127,6 +13133,7 @@ impl App {
                 self.last_focused_window = Some(self.detached[pos].window.id());
                 self.switching_to_detached = true;
                 self.detached[pos].focused = true;
+                self.detached[pos].grid_mouse.set_focus(Some(std::time::Instant::now()));
                 self.detached[pos].focus_paint_at = None;
                 // Focus implies on-screen: clear any stale occluded flag in case
                 // the WM skipped Occluded(false) on restore (F17).
@@ -13152,6 +13159,7 @@ impl App {
                 // for a switch-to-detached and the terminal hides as it should.
                 self.switching_to_detached = false;
                 self.detached[pos].focused = false;
+                self.detached[pos].grid_mouse.set_focus(None);
                 // F9 decides "hide vs raise" from JeTTY-wide focus: a focus loss
                 // this instant may be the summon hotkey's own grab churn.
                 let now = std::time::Instant::now();
@@ -15971,6 +15979,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // the focused cursor / ring; a pending focus-loss paint is moot.)
                 self.last_focused_window = Some(id);
                 self.main_focused = true;
+                self.grid_mouse.set_focus(Some(std::time::Instant::now()));
                 self.focus_lost_at = None;
                 self.focus_paint_at = None;
                 self.read_system_reduced_motion();
@@ -16006,6 +16015,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Focused(false) => {
                 self.main_focused = false;
+                self.grid_mouse.set_focus(None);
                 // Stamped for the toggle's churn grace: on X11 pressing the
                 // summon hotkey itself sends this FocusOut (its key grab) just
                 // before the hotkey event — see `FOCUS_CHURN_GRACE`.
@@ -16565,6 +16575,12 @@ impl ApplicationHandler<AppEvent> for App {
                         }) {
                             Some(crate::gridmouse::Press::OpenLink(uri)) => self.open_link(Surface::Main, &uri),
                             Some(crate::gridmouse::Press::Selecting) => self.request_main_paint(),
+                            Some(crate::gridmouse::Press::MoveBack(keys)) => {
+                                if self.click_to_move_cursor {
+                                    write_key_to_pty(self.active_tab_mut(), &keys, None, true);
+                                }
+                                self.request_main_paint();
+                            }
                             _ => {}
                         }
                     }

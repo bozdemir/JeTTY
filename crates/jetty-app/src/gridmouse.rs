@@ -135,6 +135,10 @@ const AUTOSCROLL_EDGE: f32 = 4.0;
 /// Pointer travel (px) after which a left press that went to the program counts
 /// as a drag — an attempt to select.
 const DRAG_HINT_PX: f64 = 8.0;
+/// A press this soon after the window gained the keyboard focus is the click
+/// that brought it: meant for the window, not for a place in its text. (X11
+/// window managers pass on the focus, then the click.)
+const FOCUS_CLICK: Duration = Duration::from_millis(150);
 /// Wheel reports per event at most (a touchpad fling must not flood the PTY).
 const WHEEL_MAX_REPORTS: u32 = 8;
 /// Arrow keys per wheel event at most (alternate scroll).
@@ -187,9 +191,15 @@ pub(crate) struct GridMouse {
     last_cell: Option<(usize, usize)>,
     clicks: ClickTracker,
     /// The left press selecting now was a plain single click — no modifier,
-    /// no program tracking the mouse: one that ends where it began moves the
-    /// shell's cursor there ([`release`]).
+    /// no program tracking the mouse, not the click that focused the window:
+    /// one that ends where it began moves the shell's cursor there
+    /// ([`release`]).
     prompt_click: bool,
+    /// What puts the shell's cursor back where the last click moved it from,
+    /// for a second click that makes it a double click ([`Press::MoveBack`]).
+    move_back: Option<Vec<u8>>,
+    /// Since when the window has the keyboard focus (`None`: it hasn't).
+    focused_at: Option<Instant>,
     autoscroll: Option<AutoScroll>,
     /// Wheel travel toward the next report to a tracking program, in NOTCHES
     /// (vertical, horizontal): one report per whole notch, however finely the
@@ -203,7 +213,12 @@ impl GridMouse {
     /// program is gone or no longer gets this window's mouse ([`end_gestures`]
     /// reports the releases first).
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { focused_at: self.focused_at, ..Self::default() };
+    }
+
+    /// The window gained the keyboard focus (`at`), or lost it (`None`).
+    pub fn set_focus(&mut self, at: Option<Instant>) {
+        self.focused_at = at;
     }
 
     /// When the next edge auto-scroll step is due, while a selection drag sits
@@ -311,6 +326,10 @@ pub(crate) enum Press {
     Reported,
     /// A local selection started: repaint.
     Selecting,
+    /// As [`Press::Selecting`], by the second press of a double click whose
+    /// first click moved the shell's cursor ([`Release::MoveCursor`]): these
+    /// keystrokes put it back — a double click selects a word, nothing more.
+    MoveBack(Vec<u8>),
     /// Link-modifier click on a link: open it.
     OpenLink(String),
     /// JeTTY's right click: open this window's context menu.
@@ -355,10 +374,10 @@ pub(crate) fn press(g: &mut Grid, button: MouseButton, link_mod: bool, now: Inst
             Press::Reported
         }
         Route::Local => match btn {
-            MouseBtn::Left => {
-                start_selection(g, now);
-                Press::Selecting
-            }
+            MouseBtn::Left => match start_selection(g, now) {
+                Some(keys) => Press::MoveBack(keys),
+                None => Press::Selecting,
+            },
             MouseBtn::Middle => Press::PastePrimary,
             MouseBtn::Right => Press::Menu,
             _ => Press::Ignored,
@@ -369,13 +388,16 @@ pub(crate) fn press(g: &mut Grid, button: MouseButton, link_mod: bool, now: Inst
 
 /// Start a local selection at the pointer: a single click selects by cell, a
 /// double click by word, a triple click by line — and the drag that follows
-/// extends in that unit.
-fn start_selection(g: &mut Grid, now: Instant) {
+/// extends in that unit. Returns what undoes the cursor move of a double
+/// click's first click, if it made one.
+fn start_selection(g: &mut Grid, now: Instant) -> Option<Vec<u8>> {
     // The click slop is in logical px (a touchpad's taps land a few apart).
     let (x, y) = g.pointer_f32();
     let s = if g.geom.scale > 0.0 { g.geom.scale } else { 1.0 };
     let count = g.mouse.clicks.press(MouseButton::Left, now, x / s, y / s);
-    g.mouse.prompt_click = count == 1 && g.mods.is_empty() && tracking(g.term) == MouseTracking::Off;
+    let focused = g.mouse.focused_at.is_some_and(|t| now.saturating_duration_since(t) >= FOCUS_CLICK);
+    g.mouse.prompt_click =
+        count == 1 && focused && g.mods.is_empty() && tracking(g.term) == MouseTracking::Off;
     let (line, col, left_half) = g.select_cell();
     g.term.selection_clear();
     match count {
@@ -385,6 +407,7 @@ fn start_selection(g: &mut Grid, now: Instant) {
     }
     *g.selecting = true;
     g.mouse.autoscroll = None;
+    g.mouse.move_back.take().filter(|_| count == 2)
 }
 
 /// What the caller does after [`release`].
@@ -421,7 +444,10 @@ pub(crate) fn release(g: &mut Grid, button: MouseButton) -> Release {
             _ => {
                 g.term.selection_clear();
                 match click.then(|| prompt_click_bytes(g)).flatten() {
-                    Some(bytes) => Release::MoveCursor(bytes),
+                    Some((there, back)) => {
+                        g.mouse.move_back = Some(back);
+                        Release::MoveCursor(there)
+                    }
                     None => Release::Cleared,
                 }
             }
@@ -446,14 +472,24 @@ pub(crate) fn release(g: &mut Grid, button: MouseButton) -> Release {
 /// What moves the shell's cursor to the cell under the pointer, when that is
 /// on the command line the shell is editing ([`Terminal::prompt_click`]): the
 /// left press the shell asked for (`click_events`, SGR as kitty sends it), or
-/// arrow keystrokes as the keyboard would send them in the tab's modes.
-fn prompt_click_bytes(g: &Grid) -> Option<Vec<u8>> {
+/// arrow keystrokes as the keyboard would send them in the tab's modes. With
+/// it, what moves the cursor back: a press on the cell it is on now, or as
+/// many arrows the other way.
+fn prompt_click_bytes(g: &Grid) -> Option<(Vec<u8>, Vec<u8>)> {
     if tracking(g.term) != MouseTracking::Off {
         return None;
     }
     let (line, col, _) = g.select_cell();
     Some(match g.term.prompt_click(line, col)? {
-        PromptClick::Report { col, row } => input::encode_sgr_mouse(input::MouseEvent::LeftPress, col, row),
+        PromptClick::Report { col, row } => {
+            let press = |col, row| input::encode_sgr_mouse(input::MouseEvent::LeftPress, col, row);
+            let (line, column) = g.term.cursor_viewport_cell();
+            let back = match g.term.prompt_click(line, column) {
+                Some(PromptClick::Report { col, row }) => press(col, row),
+                _ => Vec::new(),
+            };
+            (press(col, row), back)
+        }
         PromptClick::Arrows { right, count } => {
             let modes = input::KeyModes {
                 app_cursor: g.term.app_cursor_keys(),
@@ -461,7 +497,8 @@ fn prompt_click_bytes(g: &Grid) -> Option<Vec<u8>> {
                 alt_screen: g.term.alt_screen(),
                 kitty_flags: g.term.kitty_keyboard_flags(),
             };
-            input::arrow_key_bytes(right, &modes).repeat(count)
+            let arrows = |right| input::arrow_key_bytes(right, &modes).repeat(count);
+            (arrows(right), arrows(!right))
         }
     })
 }
@@ -709,7 +746,9 @@ mod tests {
         fn new(setup: &[u8]) -> Self {
             let mut term = Terminal::new(8, 4);
             term.feed(setup);
-            Win { term, mouse: GridMouse::default(), selecting: false, out: Vec::new(), geom: GEOM }
+            let mut mouse = GridMouse::default();
+            mouse.set_focus(Instant::now().checked_sub(Duration::from_secs(1)));
+            Win { term, mouse, selecting: false, out: Vec::new(), geom: GEOM }
         }
 
         /// Run `f` with the pointer over 0-based cell (col, row) and `mods`;
@@ -939,12 +978,6 @@ mod tests {
         w.at(2.0, 0.0, NONE, |g| press(g, MouseButton::Left, false, t0()));
         w.at(3.6, 0.0, NONE, |g| motion(g, t0()));
         assert_eq!(w.at(3.6, 0.0, NONE, |g| release(g, MouseButton::Left)).0, Release::Copy("ls".into()));
-        // A double click: the first click moves the cursor, the second selects.
-        let mut w = Win::new(TYPED);
-        let t = Instant::now();
-        assert!(matches!(click_at(&mut w, 3.0, 0.0, NONE, t).0, Release::MoveCursor(_)));
-        let second = click_at(&mut w, 3.0, 0.0, NONE, t + Duration::from_millis(150));
-        assert_eq!(second, (Release::Copy("ls".into()), String::new()));
         // Shift, Ctrl (a link click) or Alt held: no.
         for mods in [ModifiersState::SHIFT, ModifiersState::CONTROL, ModifiersState::ALT] {
             let mut w = Win::new(TYPED);
@@ -954,6 +987,60 @@ mod tests {
         let mut w = Win::new(&[TYPED, SGR_CLICKS].concat());
         let (r, bytes) = click_at(&mut w, 3.0, 0.0, NONE, t0());
         assert_eq!((r, bytes.as_str()), (Release::Program { dragged: false }, "\x1b[<0;4;1m"));
+    }
+
+    /// A double click selects a word: its first click's cursor move is taken
+    /// back, or a middle-click paste of that word landed inside it.
+    #[test]
+    fn a_double_click_puts_the_shells_cursor_back_where_it_was() {
+        let ms = Duration::from_millis;
+        let second = |w: &mut Win, t: Instant| {
+            let press = w.at(3.0, 0.0, NONE, |g| press(g, MouseButton::Left, false, t)).0;
+            (press, w.at(3.0, 0.0, NONE, |g| release(g, MouseButton::Left)).0)
+        };
+        for (right, setup) in [(false, TYPED.to_vec()), (true, [TYPED, b"\x1b[3G"].concat())] {
+            let (there, back) = if right { ("\x1b[C", "\x1b[D") } else { ("\x1b[D", "\x1b[C") };
+            let n = if right { 1 } else { 4 };
+            let mut w = Win::new(&setup);
+            let t = Instant::now();
+            assert_eq!(click_at(&mut w, 3.0, 0.0, NONE, t).0, Release::MoveCursor(there.repeat(n).into()));
+            let word = Release::Copy("ls".into());
+            assert_eq!(second(&mut w, t + ms(150)), (Press::MoveBack(back.repeat(n).into()), word));
+            // The third press of a triple click has nothing left to undo.
+            assert_eq!(second(&mut w, t + ms(300)).0, Press::Selecting);
+            // Two single clicks: each move stays.
+            let mut w = Win::new(&setup);
+            assert_eq!(click_at(&mut w, 3.0, 0.0, NONE, t).0, Release::MoveCursor(there.repeat(n).into()));
+            assert_eq!(second(&mut w, t + ms(900)).0, Press::Selecting);
+        }
+        // A shell that takes the click itself: a click on the old cell.
+        let mut w = Win::new(b"\x1b]133;A;click_events=1\x07$ ls");
+        let t = Instant::now();
+        assert_eq!(click_at(&mut w, 3.0, 0.0, NONE, t).0, Release::MoveCursor(b"\x1b[<0;4;1M".to_vec()));
+        assert_eq!(second(&mut w, t + ms(150)).0, Press::MoveBack(b"\x1b[<0;5;1M".to_vec()));
+    }
+
+    /// The click that brings the window its focus is for the window: it lands
+    /// anywhere, and took the shell's cursor with it.
+    #[test]
+    fn the_click_that_focuses_the_window_leaves_the_shells_cursor() {
+        let t = Instant::now();
+        for (focused_at, moves) in [
+            (None, false), // the press comes first
+            (Some(t), false),
+            (Some(t + Duration::from_millis(20)), false),
+            (t.checked_sub(Duration::from_millis(400)), true),
+        ] {
+            let mut w = Win::new(TYPED);
+            w.mouse.set_focus(focused_at);
+            let at = t + Duration::from_millis(20);
+            let click = click_at(&mut w, 3.0, 0.0, NONE, at).0;
+            assert_eq!(matches!(click, Release::MoveCursor(_)), moves, "{focused_at:?}");
+        }
+        // Another tab shown resets the gestures, not the focus.
+        let mut w = Win::new(TYPED);
+        w.mouse.reset();
+        assert!(matches!(click_at(&mut w, 3.0, 0.0, NONE, t0()).0, Release::MoveCursor(_)));
     }
 
     #[test]
