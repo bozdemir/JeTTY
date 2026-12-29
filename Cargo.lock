@@ -1183,14 +1183,14 @@ dependencies = [
 
 [[package]]
 name = "jetty"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "jetty-app",
 ]
 
 [[package]]
 name = "jetty-app"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "arboard",
  "dirs",

@@ -7,6 +7,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.32.1] — 2026-12-29
+
+**A bug-fix release: typing about 25 ms faster on a 60 Hz display, no more ways
+for a forgotten question, a click or a hostile file to cost you your shells, and
+a bash that behaves as it does without JeTTY.**
+
+### Added
+- **A build that runs out of memory no longer takes JeTTY and every tab with
+  it.** On Linux with systemd each tab runs in a scope of its own
+  (`jetty-tab-<pid>.scope`), so an out-of-memory kill ends that build only.
+
+### Changed
+- **The performance readout shows what a frame costs** in ms, instead of the
+  time since the last one, which read "383 ms · 3 fps" after a pause. It no
+  longer stalls the terminal for 5 ms every second.
+- **`auto_summon_on_finish` never takes the keyboard.** The window comes up
+  without it; on Wayland, where a new window always gets it, you get a
+  notification instead.
+- **Hiding JeTTY closes what was open over the tab:** a question, the palette,
+  help, hint mode and copy-mode; a tab name being edited is kept. The search
+  bar stays.
+- **`Ctrl+click` on a file name opens it with no editor set**, in the first of
+  nvim, vim, nano and vi, and says once which. VS Code, VSCodium, Cursor,
+  Windsurf, Zed and Sublime Text open at the line, outside a tab.
+- **Leaving an editor or Run in New Tab tab returns to the tab it came from**,
+  and a file clicked in a detached window brings up the main window.
+- A URL whose host is not plain ASCII is no longer a link: what you see and what
+  opens are the same.
+
+### Fixed
+- **Typing is no longer slowed by the caret flash.** The default flash made each
+  key about 25 ms slower on a 60 Hz display while it ran; keys now show as fast
+  as with the flash off. The cursor trail, the bell and the command pulse are
+  paced the same way.
+- **A forgotten "Quit JeTTY?" no longer answers itself.** That question, the
+  close-tab one, the palette and a rename box stayed open through `F9`, the
+  auto-hide and `jetty --new-tab`, and the next command's Enter ended every
+  shell. Closing a minimized or covered JeTTY from the taskbar brings it forward
+  with its question.
+- **Pressing `F9` twice in quick succession can no longer end JeTTY.** On X11 a
+  hide right behind a summon could crash it, and every shell with it, above all
+  on a busy machine.
+- **A small crafted file can no longer freeze every tab,** the keyboard and the
+  summon key for seconds or minutes when it is printed.
+- **A graphics driver reset in the middle of a frame** no longer ends JeTTY and
+  its shells.
+- **A click never accepts a zsh-autosuggestion.** Clicking right of the cursor
+  put the whole gray suggestion on the command line; the cursor now stops at the
+  end of what you typed. The click that focuses the window, and a double click,
+  leave the cursor where it was. In fish 4, a click in the scrollback sends
+  nothing.
+- **A held key's repeats stay with what took its press.** Enter held on a
+  palette row ran the half-typed command behind it, or confirmed Quit.
+- **bash:** Tab completes again in vi mode; an exported `PROMPT_COMMAND` no
+  longer prints `_jetty_precmd: command not found` in nested shells and tmux;
+  prompts see `PIPESTATUS` again (bash 5.1+); a readonly `PROMPT_COMMAND` or
+  `PS0` is left alone.
+- **zsh:** a system `zshenv` that gives `ZDOTDIR` a default no longer hides your
+  setup, `ksh_arrays` and `err_exit` are safe, and new users get zsh's first-run
+  setup.
+- **Links and file names with Turkish, CJK and other letters are whole**
+  (`https://tr.wikipedia.org/wiki/Türkiye` opened `…/wiki/T`).
+- **Wayland:** dragging or resizing the terminal on GNOME no longer closes it,
+  and neither does the dialog that confirms the summon key on the first launch;
+  a driver reset while the terminal is hidden no longer freezes detached and
+  Settings windows or keeps a CPU core busy; `F9` hides a terminal the
+  compositor will not focus instead of opening it again; a copy goes out even
+  while a frozen app holds up a paste.
+- **Windows:** a maximized terminal keeps its own size and place through `F9`,
+  and turns into a strip when you switch to Dropdown; the Dropdown width and
+  height settings work after the first `F9` on KWin; the terminal no longer
+  opens in the screen's corner after quick `F9` presses or after hiding from
+  fullscreen; `F9` brings an unfocused terminal to the front on X11 when the
+  pointer is over it; the minimize button no longer freezes it under tiling
+  window managers; "Go to window" no longer switches the auto-hide off; macOS:
+  `F9` no longer moves it on an external monitor of another DPI.
+- **Notify on Activity ignores redraws JeTTY caused** (focus changes, resizes),
+  and a watched tab that ends says "JeTTY · <tab> — ended".
+- **`Ctrl+Shift+C` copies the mouse selection while the search bar is open**; in
+  copy-mode it does what `y` does.
+- **`close_last_tab = "hide"` leaves detached windows alone** when the main
+  window runs out of tabs.
+- **OSC 52 copies up to 768 KB arrive** (it was 100 KB); a larger one is refused
+  with a message.
+- **Images:** an old one leaving the scrollback no longer removes the others on
+  a resize, none lands on a wrong row, a logo above the first prompt survives,
+  and one sent while entering the alternate screen is kept.
+- Theme changes no longer type `997;1n` at the prompt after tmux or nvim died.
+- Copy Last Output finds the output of a first command that was resized while it
+  ran.
+- `tput init`'s soft reset works; ED 1, origin mode, DECALN and the kitty
+  keyboard query match xterm and kitty.
+- One slow client on JeTTY's socket no longer blocks `jetty --toggle`.
+- A script whose interpreter is missing is refused with the reason instead of
+  "process died (Aborted)".
+
+### Security
+- zbus 5.19.2 (RUSTSEC-2026-0724): one malformed D-Bus message could cut JeTTY
+  off from the session bus, and with it the Wayland summon key.
+
 ## [0.32.0] — 2026-12-12
 
 **Shell integration that sets itself up, a summon key that works on Wayland,
