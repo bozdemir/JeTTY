@@ -865,12 +865,14 @@ fn summon_reopens(by: SummonBy, main_focused: bool, hide: jetty_platform::HideKi
 }
 
 /// Whether a press on the main window JeTTY took for minimized (its ─ button
-/// sets `main_occluded`) shows it is on screen after all: on Wayland, where the
-/// minimize is only a request — tiling compositors (sway, river, Hyprland)
-/// ignore it, and the window kept the focus while JeTTY stopped painting it. A
-/// minimized window gets neither keys nor clicks. X11 keeps its own signals.
-fn press_unminimizes(occluded: bool, pressed: bool, hide: jetty_platform::HideKind) -> bool {
-    occluded && pressed && hide == jetty_platform::HideKind::Close
+/// sets `main_occluded`) shows it is on screen after all: the minimize is only
+/// a request — tiling compositors (sway, river, Hyprland) and X11 window
+/// managers like dwm ignore it, and the window kept the focus while JeTTY
+/// stopped painting it. A minimized window gets neither keys nor clicks. (A
+/// real minimize reported behind a queued press sets it again: `MinimizeWatch`
+/// on X11.)
+fn press_unminimizes(occluded: bool, pressed: bool) -> bool {
+    occluded && pressed
 }
 
 /// Whether `event` is a key or button press.
@@ -8066,13 +8068,13 @@ impl App {
                 }
             }
             // Raise a detached window as a taskbar click would (the user asked).
-            // Focus moves to it: the main window's auto-hide must not take its
-            // Focused(false) for the user leaving JeTTY (as for a detach).
+            // Its Focused(true) cancels the main window's auto-hide, as for a
+            // detach. No latch for it: on Wayland an existing window does not
+            // get the focus, and the next real focus loss did not hide then.
             C::FocusWindow(id) => {
                 if let Some(dw) = self.detached_index(TabId(id)).and_then(|p| self.detached.get(p)) {
                     dw.window.set_minimized(false);
                     jetty_platform::activate_window(&dw.window);
-                    self.switching_to_detached = true;
                 }
             }
             C::SetBackdrop(pick) => self.apply_backdrop_pick(pick),
@@ -16100,15 +16102,11 @@ impl ApplicationHandler<AppEvent> for App {
         if self.tabs.is_empty() && !tabless_window_event(&event) {
             return;
         }
-        // Wayland: a key or a click on the window its ─ button minimized means
-        // the compositor ignored the minimize (tiling ones do) — it is on
-        // screen, so it paints again instead of staying frozen. (One bool on
-        // every other event.)
-        if self.main_occluded
-            && self.window.as_deref().is_some_and(|w| {
-                press_unminimizes(self.main_occluded, is_press(&event), jetty_platform::hide_kind(w))
-            })
-        {
+        // A key or a click on the window its ─ button minimized means that the
+        // minimize was ignored (tiling window managers do) — it is on screen, so
+        // it paints again instead of staying frozen. (One bool on every other
+        // event.)
+        if press_unminimizes(self.main_occluded, is_press(&event)) {
             self.main_occluded = false;
             self.request_main_paint();
         }
@@ -22433,17 +22431,15 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn a_press_on_a_window_a_tiling_compositor_never_minimized_paints_it_again() {
-        use jetty_platform::HideKind;
-        // Wayland: ─ asked for a minimize that sway ignores — the window stays
-        // on screen, focused, and a key or click reaches it: it is shown.
-        assert!(press_unminimizes(true, true, HideKind::Close));
+    fn a_press_on_a_window_that_was_never_minimized_paints_it_again() {
+        // ─ asked for a minimize that a tiling compositor (sway) or window
+        // manager (dwm) ignores — the window stays on screen, focused, and a
+        // key or click reaches it: it is shown.
+        assert!(press_unminimizes(true, true));
         // Nothing to undo, or no press (a pointer motion during a real
         // minimize's animation proves nothing).
-        assert!(!press_unminimizes(false, true, HideKind::Close));
-        assert!(!press_unminimizes(true, false, HideKind::Close));
-        // X11 learns of a restore from the window manager.
-        assert!(!press_unminimizes(true, true, HideKind::Unmap));
+        assert!(!press_unminimizes(false, true));
+        assert!(!press_unminimizes(true, false));
     }
 
     #[test]
@@ -23149,6 +23145,10 @@ mod fullscreen_helper_tests {
         let left = [((-1920, 0), (1920u32, 1080u32)), ((0, 0), (1920, 1080))];
         assert_eq!(keep_on_monitor((-300, 900), (1000, 640), &left), Some((-1000, 440)));
         // The monitor holding the spot was unplugged (F32): no spot — centre.
+        assert_eq!(keep_on_monitor((2900, 500), (1000, 640), &[((0, 0), (1920, 1080))]), None);
+        assert_eq!(keep_on_monitor((10, 10), (1000, 640), &[]), None);
+    }
+
     #[test]
     fn a_spot_on_a_macos_monitor_of_another_dpi_stays_there() {
         use super::keep_on_scaled_monitor;
@@ -23165,10 +23165,6 @@ mod fullscreen_helper_tests {
         // X11's monitors share the root window's pixels, whatever their scales.
         let x11 = [(((0, 0), (3840u32, 2160u32)), 2.0), (((3840, 0), (1920, 1080)), 1.0)];
         assert_eq!(keep_on_scaled_monitor((4000, 100), (1000, 640), 1.0, &x11, false), Some((4000, 100)));
-    }
-
-        assert_eq!(keep_on_monitor((2900, 500), (1000, 640), &[((0, 0), (1920, 1080))]), None);
-        assert_eq!(keep_on_monitor((10, 10), (1000, 640), &[]), None);
     }
 
     #[test]
