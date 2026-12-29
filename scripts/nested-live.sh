@@ -77,6 +77,10 @@ if [ "$MODE" = wayland ]; then
 else
     DISP=(-u WAYLAND_DISPLAY DISPLAY="$D")
 fi
+# OpenGL in software too, through Mesa's EGL only: with a software Vulkan jetty
+# probes OpenGL, and glvnd would load NVIDIA's EGL library, which opens the card.
+SOFT_GL=(LIBGL_ALWAYS_SOFTWARE=1 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+    __GLX_VENDOR_LIBRARY_NAME=mesa)
 JENV=(env -u JETTY -u JETTY_BIN -u TERM_PROGRAM -u TERM_PROGRAM_VERSION -u SESSION_MANAGER
     "${DISP[@]}"
     XDG_CONFIG_HOME="$SB/config" XDG_CACHE_HOME="$SB/cache" XDG_DATA_HOME="$SB/data"
@@ -84,7 +88,8 @@ JENV=(env -u JETTY -u JETTY_BIN -u TERM_PROGRAM -u TERM_PROGRAM_VERSION -u SESSI
     PATH="$SB/bin:$PATH" HISTFILE="$SB/zsh_history" GITSTATUS_CACHE_DIR="$HOME/.cache/gitstatus"
     DISABLE_AUTO_UPDATE=true
     VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
-    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json)
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+    "${SOFT_GL[@]}")
 
 # A private session bus with NO service activation, used by jetty and the WM:
 # nothing on it can D-Bus-activate a real desktop service (a portal backend, a
@@ -360,7 +365,8 @@ ctl)
     shift
     p=$(cat "$SB/jetty.pid" 2>/dev/null)
     [ -n "$p" ] && [ -d "/proc/$p" ] || die "the sandbox jetty is not running"
-    exec "${JENV[@]}" "$SB/bin/jetty" "$@"
+    # From the sandbox, not the repo: `--new-tab` opens its shell where it was run.
+    cd "$SB" && exec "${JENV[@]}" "$SB/bin/jetty" "$@"
     ;;
 raw-key)
     [ "$MODE" = x11 ] || die "raw-key: X11 sessions only (Wayland has no global hotkey: use ctl --toggle)"
