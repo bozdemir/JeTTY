@@ -298,9 +298,10 @@ pub struct Config {
     /// bash (no bash-preexec) emits no duration, so it is failure-only regardless.
     #[serde(default = "default_notify_only_on_failure")]
     pub notify_only_on_failure: bool,
-    /// Raise + focus JeTTY (and activate the firing tab) when a command finishes,
-    /// but ONLY when it is fully hidden — never steal focus mid-typing. Default
-    /// OFF. Inherits `notify_only_on_failure` (so it can be a failures-only summon).
+    /// Show JeTTY (and activate the firing tab) when a command finishes, but ONLY
+    /// when it is fully hidden, and never with the keyboard focus — on Wayland,
+    /// where a new window always gets it, a notification instead. Default OFF.
+    /// Inherits `notify_only_on_failure` (so it can be a failures-only summon).
     #[serde(default = "default_auto_summon_on_finish")]
     pub auto_summon_on_finish: bool,
     /// Show the desktop notifications programs ask for (OSC 9, OSC 777, kitty's

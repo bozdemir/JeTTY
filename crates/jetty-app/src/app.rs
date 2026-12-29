@@ -810,8 +810,8 @@ fn toggle_action(
     }
 }
 
-/// Who asked for a summon — which decides how hard the window may ask the
-/// window manager for keyboard focus ([`focus_ask`]).
+/// Who asked for a summon — which decides whether it takes the keyboard
+/// ([`summon_takes_focus`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummonBy {
     /// F9, `jetty --toggle` / `--show`, a command typed in a detached window:
@@ -837,27 +837,19 @@ enum HideCause {
     Move,
 }
 
-/// How a summon asks for focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FocusAsk {
-    /// As a taskbar click does (`jetty_platform::activate_window`).
-    Activate,
-    /// winit's plain application request, which the WM may refuse.
-    Request,
-}
-
-/// A USER summon activates the window the way the F9 raise does: winit's
-/// `focus_window()` (EWMH source 1) was refused by KWin's focus-stealing
-/// prevention whenever another window had been used since the terminal last
-/// had focus, so F9 mapped the terminal on top while the keyboard stayed with
-/// the other app — typed keys went there — and only a second F9 (the raise)
-/// focused it. JeTTY's OWN summons keep the plain request: an automatic event
-/// must never steal focus.
-fn focus_ask(by: SummonBy) -> FocusAsk {
-    match by {
-        SummonBy::User => FocusAsk::Activate,
-        SummonBy::App => FocusAsk::Request,
-    }
+/// Whether a summon takes the keyboard.
+///
+/// A USER summon activates the window the way the F9 raise does
+/// (`jetty_platform::activate_window`): winit's `focus_window()`, an EWMH
+/// request with source 1, was refused by KWin's focus-stealing prevention
+/// whenever another window had been used since the terminal last had focus, so
+/// F9 mapped the terminal on top while the keyboard stayed with the other app —
+/// typed keys went there — and only a second F9 (the raise) focused it. JeTTY's
+/// OWN summons show the window without it (`jetty_platform::show_without_focus`):
+/// an automatic event must never steal the focus, and just not asking for it was
+/// not enough — window managers focus a newly mapped window by themselves.
+fn summon_takes_focus(by: SummonBy) -> bool {
+    by == SummonBy::User
 }
 
 /// Whether a summon of the SHOWN main window closes it and opens it afresh
@@ -988,8 +980,14 @@ fn main_tab_watched(main_watching: bool, tab: usize, active: usize) -> bool {
 /// taskbar urgency with `notify_on_command_finish`, the auto-summon with
 /// `auto_summon_on_finish` while JeTTY is hidden. Independent settings: with
 /// toasts off, auto-summon used to never fire.
-fn main_finish_actions(notify_on_finish: bool, auto_summon: bool, visible: bool) -> (bool, bool) {
-    (notify_on_finish, auto_summon && !visible)
+///
+/// `opens_focused`: a summon opens a new window (Wayland), which the
+/// compositor gives the keyboard whether JeTTY wants it or not — the rest of a
+/// word typed in an editor went to the shell prompt, Enter included. There the
+/// auto-summon is a toast.
+fn main_finish_actions(notify_on_finish: bool, auto_summon: bool, visible: bool, opens_focused: bool) -> (bool, bool) {
+    let summon = auto_summon && !visible;
+    (notify_on_finish || (summon && opens_focused), summon && !opens_focused)
 }
 
 // The Settings window size is DERIVED at runtime from the panel's scaled size —
@@ -10003,7 +10001,12 @@ impl App {
             if enabled || self.auto_summon_on_finish {
                 for c in completions {
                     let watching = main_tab_watched(main_watching, i, active);
-                    let (toast, summon) = main_finish_actions(enabled, self.auto_summon_on_finish, self.visible);
+                    let (toast, summon) = main_finish_actions(
+                        enabled,
+                        self.auto_summon_on_finish,
+                        self.visible,
+                        self.parked_main.is_some(),
+                    );
                     if let Some(failed) = self.maybe_notify_main(i, c, watching, toast) {
                         if summon {
                             if failed && !summon_is_failure {
@@ -10436,7 +10439,10 @@ impl App {
                 self.out_of_tabs(event_loop);
                 return false;
             }
-            self.reattach_tab_by(0, SummonBy::App, event_loop);
+            // The keyboard goes with the shell the user is typing in, and
+            // stays where it is otherwise.
+            let by = if self.detached[0].focused { SummonBy::User } else { SummonBy::App };
+            self.reattach_tab_by(0, by, event_loop);
         }
         if active_removed {
             let left: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
@@ -10708,11 +10714,16 @@ impl App {
     /// — after a `Focused(false)`, the mark of another client's keyboard grab
     /// (see `autohide_due`). One X round trip; `false` off X11.
     fn focus_still_on_jetty(&self) -> bool {
+        jetty_platform::holds_input_focus(&self.open_windows())
+    }
+
+    /// Every JeTTY window that exists right now.
+    fn open_windows(&self) -> Vec<&Window> {
         let mut wins: Vec<&Window> = Vec::with_capacity(2 + self.detached.len());
         wins.extend(self.window.as_deref());
         wins.extend(self.settings_window.as_deref());
         wins.extend(self.detached.iter().map(|d| &*d.window));
-        jetty_platform::holds_input_focus(&wins)
+        wins
     }
 
     /// The JeTTY window `lost` lost the focus (`to_sibling`: to another one of
@@ -10996,9 +11007,13 @@ impl App {
         let now = std::time::Instant::now();
         // JeTTY is "in front" when ANY of its windows has focus: F9 from the
         // Settings window or a detached window hides, like from the main one.
-        let jetty_focused = self.main_focused
+        // The X server has the last word: this very press's grab "focused" the
+        // window under the pointer, and F9 hid a terminal left behind another
+        // app, or summoned without the keyboard, instead of bringing it up.
+        let jetty_focused = (self.main_focused
             || self.settings_window.as_ref().is_some_and(|w| w.has_focus())
-            || self.detached.iter().any(|dw| dw.focused);
+            || self.detached.iter().any(|dw| dw.focused))
+            && !jetty_platform::input_focus_elsewhere(&self.open_windows());
         match toggle_action(
             self.visible,
             jetty_focused,
@@ -11029,9 +11044,14 @@ impl App {
     }
 
     fn set_visibility_by(&mut self, want: bool, by: SummonBy, event_loop: &ActiveEventLoop) {
-        let ask_focus = |win: &Window| match focus_ask(by) {
-            FocusAsk::Activate => jetty_platform::activate_window(win),
-            FocusAsk::Request => win.focus_window(),
+        let ask_focus = |win: &Window| {
+            if summon_takes_focus(by) {
+                jetty_platform::activate_window(win);
+            }
+        };
+        let show = |win: &Window| match summon_takes_focus(by) {
+            true => win.set_visible(true),
+            false => jetty_platform::show_without_focus(win),
         };
         // Wayland: a shown window behind another app can't be raised — close it
         // and summon it afresh, focused (`summon_reopens`).
@@ -11149,7 +11169,7 @@ impl App {
                     if let Some(s) = give_back {
                         let _ = win.request_inner_size(s);
                     }
-                    win.set_visible(true);
+                    show(win);
                     // Onto a monitor of another DPI the window keeps its
                     // logical size: say which — its size now, at its scale
                     // now — so the `ScaleFactorChanged` the move brings sizes
@@ -11177,7 +11197,7 @@ impl App {
                     // the WM (the window lands centered). pending_dock_frames
                     // re-asserts the top-strip geometry on the next few
                     // post-map redraws so it actually docks to the top.
-                    win.set_visible(true);
+                    show(win);
                     self.dock_rect =
                         dock_window_top(win, self.dropdown_width_pct, self.dropdown_height_pct, target.as_ref());
                     self.pending_dock_frames = 5;
@@ -11207,7 +11227,7 @@ impl App {
                     // `None → Some`, and `main_fullscreen` is already true so the
                     // corners are flat for those frames), but the blueprint's
                     // "nothing is deferred here" claim was simply wrong.
-                    win.set_visible(true);
+                    show(win);
                     // On the pointer's monitor: the windowed spot goes there
                     // first — kept when it is on that monitor, else centred —
                     // as the spot an F11 escape comes back to, and on macOS the
@@ -16139,6 +16159,9 @@ impl ApplicationHandler<AppEvent> for App {
                     self.clear_all_link_hovers();
                 }
             }
+            // X11: the hide itself "focuses" the window it takes off screen, when
+            // the pointer was over it (`jetty_platform::input_focus_elsewhere`).
+            WindowEvent::Focused(true) if !self.visible => {}
             WindowEvent::Focused(true) => {
                 // The main terminal window gained focus. (Its paint below shows
                 // the focused cursor / ring; a pending focus-loss paint is moot.)
@@ -21261,7 +21284,7 @@ mod close_last_tab_tests {
     fn a_summon_with_no_tab_opens_one_before_showing() {
         let body = body_of(include_str!("app.rs"), "fn set_visibility_by(&mut self");
         let spawn = body.find("if self.tabs.is_empty() && self.new_tab_with_cwd(None)").expect("the fresh tab");
-        let show = body.find("win.set_visible(true)").expect("the show");
+        let show = body.find(" show(win);").expect("the show");
         assert!(spawn < show);
     }
 
@@ -22158,9 +22181,9 @@ mod scheduler_tests {
     //! The window itself can't run under `cargo test`, so every rule that keeps
     //! the loop at 0-CPU idle (or makes it wake) is a pure function tested here.
     use super::{
-        anim_expired, autohide_due, burst_drives_frames, focus_ask, focus_loss_hides, main_finish_actions, main_tab_watched,
-        next_acquire_retry, parked_size, perf_idle_decision, press_unminimizes, summon_reopens, toggle_action,
-        AutohideDue, FocusAsk, FocusLoss, IdleHud, OwnDrag, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS, AUTOHIDE_GRAB_FAST_FOR,
+        anim_expired, autohide_due, burst_drives_frames, focus_loss_hides, main_finish_actions, main_tab_watched,
+        next_acquire_retry, parked_size, perf_idle_decision, press_unminimizes, summon_reopens, summon_takes_focus, toggle_action,
+        AutohideDue, FocusLoss, IdleHud, OwnDrag, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS, AUTOHIDE_GRAB_FAST_FOR,
         AUTOHIDE_GRAB_SLOW_RECHECK, FOCUS_CHURN_GRACE, KEY_ECHO_GRACE, RAISE_RETRY_WINDOW,
     };
     use std::time::{Duration, Instant};
@@ -22215,10 +22238,10 @@ mod scheduler_tests {
         // (EWMH source 1) was refused by KWin's focus-stealing prevention once
         // another window had been used — the terminal mapped on top with the
         // keys still going to the other app. Ask as the raise does (source 2).
-        assert_eq!(focus_ask(SummonBy::User), FocusAsk::Activate);
+        assert!(summon_takes_focus(SummonBy::User));
         // JeTTY's own summons (a finished command, an adopted detached shell)
-        // never force focus: the WM may refuse them.
-        assert_eq!(focus_ask(SummonBy::App), FocusAsk::Request);
+        // leave it where the user is typing.
+        assert!(!summon_takes_focus(SummonBy::App));
     }
 
     #[test]
@@ -22557,12 +22580,21 @@ mod scheduler_tests {
 
     #[test]
     fn auto_summon_does_not_need_the_toasts() {
-        // (notify_on_finish, auto_summon, visible) → (toast, summon).
-        assert_eq!(main_finish_actions(false, true, false), (false, true), "toasts off, hidden: summon");
-        assert_eq!(main_finish_actions(true, true, false), (true, true));
-        assert_eq!(main_finish_actions(true, false, false), (true, false));
-        assert_eq!(main_finish_actions(true, true, true), (true, false), "shown: nothing to summon");
-        assert_eq!(main_finish_actions(false, false, false), (false, false));
+        // (notify_on_finish, auto_summon, visible, opens_focused) → (toast, summon).
+        assert_eq!(main_finish_actions(false, true, false, false), (false, true), "toasts off, hidden: summon");
+        assert_eq!(main_finish_actions(true, true, false, false), (true, true));
+        assert_eq!(main_finish_actions(true, false, false, false), (true, false));
+        assert_eq!(main_finish_actions(true, true, true, false), (true, false), "shown: nothing to summon");
+        assert_eq!(main_finish_actions(false, false, false, false), (false, false));
+    }
+
+    #[test]
+    fn auto_summon_is_a_toast_where_a_new_window_takes_the_keyboard() {
+        // Wayland: the summon would open a window over whatever the user types in.
+        assert_eq!(main_finish_actions(false, true, false, true), (true, false), "also with the toasts off");
+        assert_eq!(main_finish_actions(true, true, false, true), (true, false));
+        assert_eq!(main_finish_actions(false, false, false, true), (false, false), "not asked for");
+        assert_eq!(main_finish_actions(false, true, true, true), (false, false), "shown already");
     }
 
     #[test]

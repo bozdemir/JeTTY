@@ -579,12 +579,28 @@ pub fn activate_window(win: &Window) {
 /// such grab (Wayland, macOS), for windows that are not X11 windows, and when
 /// the server can't be reached — the caller then takes the loss as real.
 pub fn holds_input_focus(windows: &[&Window]) -> bool {
+    input_focus(windows) == Some(true)
+}
+
+/// Whether the X server has its keyboard focus on something else than
+/// `windows` — the other half of [`holds_input_focus`], for a `Focused(true)`
+/// that is none: while the focus is on the root window, or a key grab on it is
+/// active (the summon hotkey's), X sends the window under the POINTER a FocusIn
+/// (detail NotifyPointer), and winit reports that like any other. `false` where
+/// there is no such thing to ask.
+pub fn input_focus_elsewhere(windows: &[&Window]) -> bool {
+    input_focus(windows) == Some(false)
+}
+
+/// Whether the X input focus is on one of `windows`; `None` for windows that
+/// are not X11 ones and when the server can't tell or can't be reached.
+fn input_focus(windows: &[&Window]) -> Option<bool> {
     #[cfg(all(unix, not(target_os = "macos")))]
     return x11::focus_on(windows);
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
         let _ = windows;
-        false
+        None
     }
 }
 
@@ -749,10 +765,28 @@ pub fn hide_window(win: &Window) {
     x11::withdraw(win);
 }
 
+/// Show the hidden `win` WITHOUT taking the keyboard: JeTTY comes up on its own
+/// (a command finished) while the user types in another app. On X11 the window
+/// says so before it is mapped — a `_NET_WM_USER_TIME` of 0, EWMH's "do not
+/// focus me when I appear": every window manager focused it like any new window
+/// otherwise, whether JeTTY asked for it or not. On macOS it is ordered in front
+/// without activating JeTTY (winit's `set_visible` makes it the key window). A
+/// Wayland client has no such word: the compositor focuses the window a
+/// [`HideKind::Close`] summon opens, so there the app must not open one.
+pub fn show_without_focus(win: &Window) {
+    #[cfg(target_os = "macos")]
+    if macos::order_in_front(win) {
+        return;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    x11::no_focus_on_map(win);
+    win.set_visible(true);
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSEvent, NSScreen};
+    use objc2_app_kit::{NSEvent, NSScreen, NSView};
     use winit::monitor::MonitorHandle;
     use winit::platform::macos::MonitorHandleExtMacOS;
 
@@ -780,6 +814,22 @@ mod macos {
         })
     }
 
+    /// [`super::show_without_focus`] on macOS. `false` when there is no window
+    /// to reach (never for a live winit one): the caller shows it as usual.
+    pub(super) fn order_in_front(win: &winit::window::Window) -> bool {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(RawWindowHandle::AppKit(handle)) = win.window_handle().map(|h| h.as_raw()) else { return false };
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
+        // SAFETY: the content view of a live winit window, used at once on the
+        // main thread (checked above).
+        let view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let Some(window) = view.window() else { return false };
+        window.orderFrontRegardless();
+        true
+    }
+
     /// [`super::monitor_under_pointer`] on macOS: the monitor whose screen
     /// frame holds `NSEvent.mouseLocation` — both in AppKit's global points,
     /// so no scale enters. `None` off the main thread or when no screen holds
@@ -805,7 +855,10 @@ mod x11 {
     use winit::window::Window;
     use x11rb::connection::Connection;
     use x11rb::errors::ReplyError;
-    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask, UnmapNotifyEvent, UNMAP_NOTIFY_EVENT};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus, PropMode, UnmapNotifyEvent,
+        UNMAP_NOTIFY_EVENT,
+    };
     use x11rb::rust_connection::RustConnection;
 
     /// EWMH `_NET_ACTIVE_WINDOW` source indication for a request made on the
@@ -830,6 +883,7 @@ mod x11 {
             _NET_WM_STRUT,
             _NET_WORKAREA,
             _NET_CURRENT_DESKTOP,
+            _NET_WM_USER_TIME,
         }
     }
 
@@ -901,6 +955,19 @@ mod x11 {
         .is_some()
     }
 
+    /// [`super::show_without_focus`]'s word to the window manager. The round
+    /// trip puts it on the window before winit's own connection maps it; the
+    /// next hide takes it back (`withdraw`).
+    pub(super) fn no_focus_on_map(win: &Window) {
+        let Some(xid) = xid(win) else { return };
+        with_helper(|h| {
+            use x11rb::wrapper::ConnectionExt as _;
+            h.conn
+                .change_property32(PropMode::REPLACE, xid, h.atoms._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])?
+                .check()
+        });
+    }
+
     /// [`super::hide_window`]'s second half on X11 — ICCCM's withdraw: after
     /// its own unmap a client sends the root a synthetic UnmapNotify for the
     /// window, as Xlib's `XWithdrawWindow` does. It is the only word a window
@@ -910,7 +977,8 @@ mod x11 {
     /// minimized taskbar entry behind, and a click on it showed the window for
     /// an instant before winit unmapped it again — the window manager then let
     /// go of it, and only the summon key brought it back. For a window that was
-    /// on screen it repeats what the real UnmapNotify already said.
+    /// on screen it repeats what the real UnmapNotify already said. A user's
+    /// summon may focus the window again (`no_focus_on_map`).
     pub(super) fn withdraw(win: &Window) {
         let Some(xid) = xid(win) else { return };
         after_winit(win);
@@ -922,19 +990,24 @@ mod x11 {
                 window: xid,
                 from_configure: false,
             };
+            h.conn.delete_property(xid, h.atoms._NET_WM_USER_TIME)?;
             h.conn
                 .send_event(false, h.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)?
                 .check()
         });
     }
 
-    /// [`super::holds_input_focus`]: GetInputFocus names one of `windows`.
-    pub(super) fn focus_on(windows: &[&Window]) -> bool {
+    /// [`super::input_focus`]: whether GetInputFocus names one of `windows`.
+    /// `None` for PointerRoot (no window manager): the keyboard is then with
+    /// whatever window the pointer is over, as winit says.
+    pub(super) fn focus_on(windows: &[&Window]) -> Option<bool> {
         let xids: Vec<u32> = windows.iter().filter_map(|w| xid(w)).collect();
         if xids.is_empty() {
-            return false;
+            return None;
         }
-        with_helper(|h| Ok(h.conn.get_input_focus()?.reply()?.focus)).is_some_and(|focus| xids.contains(&focus))
+        with_helper(|h| Ok(h.conn.get_input_focus()?.reply()?.focus))
+            .filter(|&focus| focus != u32::from(InputFocus::POINTER_ROOT))
+            .map(|focus| xids.contains(&focus))
     }
 
     /// [`super::monitor_under_pointer`] on X11: the pointer, in root window
