@@ -1143,6 +1143,20 @@ pub struct App {
     /// (`place_center`). Without it a switch from Dropdown to Center kept the
     /// monitor-wide strip for good.
     center_size: Option<winit::dpi::PhysicalSize<u32>>,
+    /// The main window's own place, read once it stood still after a move or a
+    /// resize (`own_place_at`) and only while nothing stretched it: what a
+    /// maximized window goes back to (`App::place_to_keep`). The window manager
+    /// keeps that itself, but a hide makes it forget: X11 withdraws the window,
+    /// Wayland closes it. The size is logical (the monitor may change).
+    own_place: Option<(Option<winit::dpi::PhysicalPosition<i32>>, winit::dpi::LogicalSize<f64>)>,
+    /// When to read it: a debounce, one wake after the last move or resize.
+    own_place_at: Option<std::time::Instant>,
+    /// X11: the hide took a maximized window off screen, so the next Center
+    /// summon maps it at its own place and maximizes it again.
+    remaximize: bool,
+    /// The hide left fullscreen: until the window manager has given the window
+    /// its windowed size back, only `last_windowed_size` knows it.
+    hidden_from_fullscreen: bool,
     /// Whether the window manager has placed the main window at a windowed spot
     /// yet (a `Moved` while shown and not fullscreen). Until then its position
     /// is winit's creation default — the root origin on X11 — never a spot to
@@ -2457,6 +2471,10 @@ impl App {
             pending_center_pos: None,
             pending_center_size: None,
             center_size: None,
+            own_place: None,
+            own_place_at: None,
+            remaximize: false,
+            hidden_from_fullscreen: false,
             main_placed: false,
             // Session-only; the first open / first summon establishes it from
             // `window_mode` (rule F0: never fullscreen while hidden).
@@ -8270,11 +8288,44 @@ impl App {
     /// `is_maximized()`, because a position set on a maximized X11 window is
     /// ignored or half-applied); a second ▢ then normalises it (amendment I-F).
     fn toggle_main_maximized(&mut self) {
+        // A place not read yet (moved a moment ago) is about to be stretched.
+        if self.own_place_at.is_some() {
+            self.note_own_place();
+        }
         if self.main_fullscreen {
             self.set_main_fullscreen(false);
         } else if let Some(win) = &self.window {
             win.set_maximized(!win.is_maximized());
         }
+    }
+
+    /// Read the main window's own place (see `own_place`) — unless it is
+    /// maximized, fullscreen, hidden or a Dropdown strip.
+    fn note_own_place(&mut self) {
+        self.own_place_at = None;
+        let Some(win) = &self.window else { return };
+        if !self.visible || self.main_fullscreen || self.window_mode == WindowMode::Dropdown || win.is_maximized() {
+            return;
+        }
+        self.own_place = Some((win.outer_position().ok(), win.inner_size().to_logical(win.scale_factor())));
+    }
+
+    /// The place `win`, the main window, is to come back to when a hide,
+    /// fullscreen or a Dropdown strip takes it from where it is now (see the
+    /// pure [`place_to_keep`]).
+    fn place_to_keep(&self, win: &Window) -> Place {
+        // macOS: a zoomed window keeps its own frame through all of them.
+        let maximized = !cfg!(target_os = "macos") && (self.remaximize || win.is_maximized());
+        place_to_keep(
+            maximized.then(|| self.own_place(win)).flatten(),
+            self.pending_center_pos.filter(|_| self.pending_center_frames > 0),
+            || Place { pos: win.outer_position().ok(), size: win.inner_size() },
+        )
+    }
+
+    /// `own_place` in physical px at `win`'s scale.
+    fn own_place(&self, win: &Window) -> Option<Place> {
+        self.own_place.map(|(pos, size)| Place { pos, size: size.to_physical(win.scale_factor()) })
     }
 
     /// Enter / leave OS fullscreen on the MAIN window — the single chokepoint.
@@ -8328,7 +8379,7 @@ impl App {
             // after the async un-fullscreen request, `outer_size()` still reports
             // the monitor on X11, and centring from that lands in the corner.
             capture_pre_fullscreen(
-                &win,
+                self.place_to_keep(&win),
                 self.window_mode,
                 self.main_placed,
                 self.center_size,
@@ -8619,12 +8670,17 @@ impl App {
             // monitor's: the one captured on the way in is its own.
             if let Some(w) = &self.window {
                 let live_is_stale = was_fullscreen || (self.window_mode == WindowMode::Fullscreen && !self.visible);
+                let own = self.place_to_keep(w);
                 if self.center_size.is_none() {
-                    self.center_size = if live_is_stale { self.last_windowed_size } else { Some(w.inner_size()) };
+                    self.center_size = if live_is_stale { self.last_windowed_size } else { Some(own.size) };
                 }
                 if self.visible && !was_fullscreen {
-                    self.last_pos = w.outer_position().ok().or(self.last_pos);
+                    self.last_pos = own.pos.or(self.last_pos);
                 }
+            } else if let Some(parked) = self.parked_main.filter(|_| self.center_size.is_none()) {
+                // Hidden on Wayland: the size the closed window is built with.
+                let size = winit::dpi::LogicalSize::new(parked.size.0, parked.size.1);
+                self.center_size = Some(size.to_physical(parked.scale));
             }
         }
         // Assign FIRST: `set_main_fullscreen` reads `window_mode` to decide both
@@ -8649,15 +8705,15 @@ impl App {
                 WindowMode::Dropdown => {
                     // Match the plain Dropdown mode-switch below, so the slide-in
                     // does not depend on whether F11 happened to be pressed
-                    // earlier — but only when the exit actually DOCKED the window.
-                    // `set_main_fullscreen(false)` skips the dock while maximized
-                    // (amendment I-F: a position on a maximized X11 window is
-                    // ignored or half-applied) and `fullscreen_exit_frames` returns
-                    // (0, 0) there — so maximize → F11 → Dropdown leaves an
-                    // undocked, still-maximized window, and sliding it would animate
-                    // a top strip that was never there.
-                    let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
-                    if self.visible && !maximized {
+                    // earlier. `set_main_fullscreen(false)` skips the dock while
+                    // maximized (it hands the maximized window back), but a strip
+                    // was asked for: dock it here (which un-maximizes).
+                    if self.visible {
+                        if let Some(w) = self.window.as_ref().filter(|w| w.is_maximized()) {
+                            self.dock_rect =
+                                dock_window_top(w, self.dropdown_width_pct, self.dropdown_height_pct, None);
+                            self.pending_dock_frames = 5;
+                        }
                         self.slide_anim = slide_start(self.motion_reduced(), std::time::Instant::now());
                     }
                 }
@@ -10767,6 +10823,7 @@ impl App {
         // Rule F0: drop the OS fullscreen state while the window is still MAPPED,
         // BEFORE `set_visible(false)` below.
         let was_fullscreen = self.exit_main_fullscreen_bare();
+        self.hidden_from_fullscreen = was_fullscreen;
         if let Some(win) = &self.window {
             // Remember the current spot so the next Center summon restores it
             // (Dropdown re-docks, so it saves nothing). Never when we were
@@ -10774,10 +10831,16 @@ impl App {
             // window reports the monitor origin, which would poison the user's
             // remembered spot to the screen corner — and
             // `set_main_fullscreen(true)` already saved the real pre-fullscreen
-            // position on the way in.
+            // position on the way in. (Maximized: the spot from before, too.)
             if self.window_mode == WindowMode::Center && !was_fullscreen {
-                self.last_pos = win.outer_position().ok();
+                self.last_pos = self.place_to_keep(win).pos;
             }
+            // X11's withdraw makes the window manager forget that the window was
+            // maximized, and what it was before.
+            self.remaximize = !cfg!(target_os = "macos")
+                && self.window_mode == WindowMode::Center
+                && jetty_platform::hide_kind(win) == jetty_platform::HideKind::Unmap
+                && win.is_maximized();
             // Unmapped — or, on Wayland, closed at the end of this hide.
             jetty_platform::hide_window(win);
         }
@@ -10876,7 +10939,11 @@ impl App {
             return;
         }
         let Some(win) = self.window.take() else { return };
-        let windowed = if was_fullscreen { self.last_windowed_size } else { None };
+        let windowed = match self.last_windowed_size.filter(|_| was_fullscreen) {
+            Some(size) => Some(size),
+            None if win.is_maximized() => Some(self.place_to_keep(&win).size),
+            None => None,
+        };
         self.parked_main = Some(ParkedMain {
             size: parked_size(win.inner_size(), win.scale_factor(), windowed),
             maximized: win.is_maximized(),
@@ -11155,6 +11222,7 @@ impl App {
             self.visible = false;
             return;
         }
+        let remaximize = self.remaximize;
         if let Some(win) = &self.window {
             // macOS: a hide may have hidden the whole application, whose
             // windows then stay off screen — un-hide it first (without
@@ -11165,7 +11233,11 @@ impl App {
                     // A size a Dropdown strip took comes back BEFORE the map: a
                     // window manager judges a window by the size it maps with
                     // (KWin maximized a monitor-wide one horizontally).
-                    let give_back = self.center_size.take();
+                    // So does the own size of a window that hid maximized:
+                    // mapped as big as the monitor, it stayed that big when the
+                    // user restored it.
+                    let own = if remaximize { self.own_place(win).map(|p| p.size) } else { None };
+                    let give_back = self.center_size.take().or(own);
                     if let Some(s) = give_back {
                         let _ = win.request_inner_size(s);
                     }
@@ -11187,9 +11259,20 @@ impl App {
                     // it (and a size given back) on the next few post-map
                     // redraws (mirrors pending_dock_frames) or the WM's own
                     // placement wins.
-                    self.pending_center_pos = place_center(win, &mut self.last_pos, give_back, None, target.as_ref());
+                    // The size, too, is still the monitor's right after a hide
+                    // that left fullscreen: centred by it, the window landed in
+                    // the monitor's corner.
+                    let windowed = self.last_windowed_size.filter(|_| self.hidden_from_fullscreen);
+                    self.pending_center_pos =
+                        place_center(win, &mut self.last_pos, give_back, windowed, target.as_ref());
                     self.pending_center_size = give_back;
                     self.pending_center_frames = if self.pending_center_pos.is_some() { 5 } else { 0 };
+                    // Maximized again, from its own place — and nothing
+                    // re-asserted over it.
+                    if remaximize {
+                        win.set_maximized(true);
+                        self.pending_center_frames = 0;
+                    }
                 }
                 WindowMode::Dropdown => {
                     // Show FIRST so the window is mapped, THEN dock: on X11 a
@@ -11244,7 +11327,7 @@ impl App {
                     // window: the first summon of a `--background` start reads
                     // winit's creation origin here (X11).
                     capture_pre_fullscreen(
-                        win,
+                        self.place_to_keep(win),
                         mode,
                         self.main_placed,
                         self.center_size,
@@ -11267,6 +11350,7 @@ impl App {
                     self.pending_dock_frames = 0;
                 }
             }
+            self.remaximize = false;
             // Pay back a reflow the hide dropped (see
             // `reflow_deferred_by_hide`) at THIS geometry. When the summon's own
             // geometry change produces a `Resized`, that overwrites this
@@ -14607,6 +14691,10 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
         }
+        // The main window stood still after a move or a resize: its own place.
+        if self.own_place_at.is_some_and(|d| std::time::Instant::now() >= d) {
+            self.note_own_place();
+        }
         // Debounced config/theme hot-reload: the burst settled (no newer
         // ConfigChanged pushed the deadline out) — apply it once. (The deadline is
         // routed through WaitUntil below, so idle stays at zero work.)
@@ -15055,6 +15143,10 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(d) = self.pending_autohide_at {
             merge_wake(&mut wake_at, d);
         }
+        // The main window's own place, once it stands still (as above).
+        if let Some(d) = self.own_place_at {
+            merge_wake(&mut wake_at, d);
+        }
         // The debounced config/theme reload deadline (elapsed ones ran above), so
         // the loop wakes exactly once to apply it instead of polling.
         if let Some(d) = self.pending_reload_at {
@@ -15375,7 +15467,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // now is winit's creation origin — "restored", an F11 escape put
                 // the window in the corner of the screen.
                 capture_pre_fullscreen(
-                    &window,
+                    Place { pos: None, size: window.inner_size() },
                     WindowMode::Fullscreen,
                     false,
                     self.center_size,
@@ -16060,6 +16152,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.visible && !self.main_fullscreen {
                     self.main_placed = true;
                 }
+                self.own_place_at = Some(std::time::Instant::now() + OWN_PLACE_SETTLE);
                 // The only event that can change the Dropdown top-flush answer
                 // without a resize; re-derived once on the next frame instead of
                 // an X11 round-trip on every frame.
@@ -16072,6 +16165,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Resized(size) => {
                 self.top_flush_dirty = true;
+                self.own_place_at = Some(std::time::Instant::now() + OWN_PLACE_SETTLE);
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
@@ -20788,7 +20882,7 @@ fn place_center(
 /// strip has it: the exit's centring maths needs it whatever the mode, and a
 /// Dropdown exit simply re-docks and ignores it.
 fn capture_pre_fullscreen(
-    win: &Arc<Window>,
+    now: Place,
     mode: WindowMode,
     placed: bool,
     center_size: Option<winit::dpi::PhysicalSize<u32>>,
@@ -20798,11 +20892,43 @@ fn capture_pre_fullscreen(
     if spot_is_its_own(mode, placed, center_size.is_some()) {
         // `.or(*last_pos)` keeps an existing saved spot when the read fails
         // (Wayland). Consistent with the loosened `center_reassert_ok`.
-        *last_pos = win.outer_position().ok().or(*last_pos);
+        *last_pos = now.pos.or(*last_pos);
     }
     // Read BEFORE the fullscreen request: afterwards this is the monitor size.
-    *last_windowed_size = Some(center_size.unwrap_or_else(|| win.outer_size()));
+    *last_windowed_size = Some(center_size.unwrap_or(now.size));
 }
+
+/// Where and how big the main window is, physical px: its top-left (`None` on
+/// Wayland, where no client is told) and its size — inner and outer alike, for
+/// a window without decorations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    size: winit::dpi::PhysicalSize<u32>,
+}
+
+/// The place the main window is to come back to when it leaves the one it has
+/// now, `live` — that one, but
+/// * maximized: its place from `before`. Saving the monitor's corner and size,
+///   its own were gone for good;
+/// * while a summon still re-asserts the spot it `asked` for: that spot. The
+///   window manager has not acted yet, and the live position is the screen's
+///   corner, where every later summon then opened it.
+fn place_to_keep(
+    before: Option<Place>,
+    asked: Option<winit::dpi::PhysicalPosition<i32>>,
+    live: impl FnOnce() -> Place,
+) -> Place {
+    before.unwrap_or_else(|| {
+        let live = live();
+        Place { pos: asked.or(live.pos), size: live.size }
+    })
+}
+
+/// How long the main window must stand still for its place to be its own
+/// (`App::own_place`): a window manager moves and resizes a window it maximizes
+/// before it says so.
+const OWN_PLACE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// `capture_pre_fullscreen`'s position predicate (pure): the window's position
 /// is a spot to come back to only outside Dropdown mode, once the window
@@ -21049,6 +21175,10 @@ fn dock_window_top(
     let mon = on.cloned().or_else(|| jetty_platform::monitor_for_window(win))?;
     let (area_pos, area_size) = jetty_platform::work_area(win, &mon);
     let rect = dock_rect((area_pos.x, area_pos.y, area_size.width, area_size.height), width_pct, height_pct);
+    // A maximized window ignores the size asked for and never became a strip —
+    // nor did the strip itself follow its width setting: a window manager may
+    // take a monitor-wide window for a maximized one when it maps (KWin does).
+    win.set_maximized(false);
     if std::env::var("JETTY_DEBUG_DOCK").is_ok() {
         eprintln!(
             "jetty dock: chosen monitor pos=({},{}) size={}x{}, work area ({},{}) {}x{} → target=({},{}) size={}x{}; window currently at outer_position={:?}",
@@ -22182,9 +22312,9 @@ mod scheduler_tests {
     //! the loop at 0-CPU idle (or makes it wake) is a pure function tested here.
     use super::{
         anim_expired, autohide_due, burst_drives_frames, focus_loss_hides, main_finish_actions, main_tab_watched,
-        next_acquire_retry, parked_size, perf_idle_decision, press_unminimizes, summon_reopens, summon_takes_focus, toggle_action,
-        AutohideDue, FocusLoss, IdleHud, OwnDrag, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS, AUTOHIDE_GRAB_FAST_FOR,
-        AUTOHIDE_GRAB_SLOW_RECHECK, FOCUS_CHURN_GRACE, KEY_ECHO_GRACE, RAISE_RETRY_WINDOW,
+        next_acquire_retry, parked_size, perf_idle_decision, press_unminimizes, summon_reopens, summon_takes_focus,
+        toggle_action, AutohideDue, FocusLoss, IdleHud, OwnDrag, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS,
+        AUTOHIDE_GRAB_FAST_FOR, AUTOHIDE_GRAB_SLOW_RECHECK, FOCUS_CHURN_GRACE, KEY_ECHO_GRACE, RAISE_RETRY_WINDOW,
     };
     use std::time::{Duration, Instant};
 
@@ -23053,6 +23183,25 @@ mod fullscreen_helper_tests {
         // Never below the window's minimum, never beyond the area.
         assert_eq!(rect((0, 0, 1920, 1080), 0.1, 0.1), (760, 0, 400, 200));
         assert_eq!(rect((0, 0, 300, 150), 1.0, 1.0), (0, 0, 300, 150));
+    }
+
+    #[test]
+    fn a_window_keeps_its_own_place_while_maximized_or_not_placed_yet() {
+        use super::{place_to_keep, Place};
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        let place = |x, y, w, h| Place { pos: Some(PhysicalPosition::new(x, y)), size: PhysicalSize::new(w, h) };
+        let (own, monitor) = (place(300, 150, 900, 600), place(0, 0, 1920, 1080));
+        assert_eq!(place_to_keep(None, None, || own), own, "where it is");
+        // Maximized: hidden and summoned, it was restored to the monitor's size
+        // in its corner.
+        assert_eq!(place_to_keep(Some(own), None, || monitor), own);
+        assert_eq!(place_to_keep(None, None, || monitor), monitor, "its own place was never seen");
+        // F9 mashed: the hide read the corner a window sits in until the window
+        // manager acts on the summon's position.
+        let unplaced = place(0, 0, 900, 600);
+        assert_eq!(place_to_keep(None, own.pos, || unplaced), own);
+        // Wayland knows no position.
+        assert_eq!(place_to_keep(None, None, || Place { pos: None, ..own }), Place { pos: None, ..own });
     }
 
     #[test]
