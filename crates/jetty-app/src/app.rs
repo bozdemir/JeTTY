@@ -922,14 +922,12 @@ fn anim_expired(start: std::time::Instant, secs: f32, now: std::time::Instant) -
 /// the snap back to the bottom from scrollback) — 25 ms is below perception.
 const KEY_ECHO_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Whether a caret-flash burst may drive continuous (`Poll`) frames: only once
-/// its FIRST frame was painted by the echo (or the grace fallback) — otherwise
-/// the `Poll` would render exactly the pre-echo frame the deferral avoids.
-fn caret_drives_frames(
-    caret_anim: Option<std::time::Instant>,
-    key_paint_due: Option<std::time::Instant>,
-) -> bool {
-    caret_anim.is_some() && key_paint_due.is_none()
+/// Whether a window's short bursts (caret flash, cursor trail, bell, command
+/// pulse) may ask for a frame of their own: not while a keystroke's echo is
+/// awaited (or its grace fallback) — that would render exactly the pre-echo
+/// frame the deferral avoids. The caret flash's FIRST frame is thus the echo's.
+fn burst_drives_frames(animating: bool, key_paint_due: Option<std::time::Instant>) -> bool {
+    animating && key_paint_due.is_none()
 }
 
 /// Whether an OSC 133 completion reports a FAILED command (a nonzero exit).
@@ -1032,9 +1030,9 @@ pub struct App {
     /// The main window's event glitch (`glitch_on_error` / `glitch_on_bell`):
     /// a bounded 200 ms burst, rate-limited to one per second.
     glitch: crate::effects::Glitch,
-    /// When `about_to_wait` last requested a PACED effect-animation frame for
-    /// the main window — the anchor of its steady ≤30 fps cadence
-    /// (`effects::anim_step`).
+    /// When `about_to_wait` last requested a PACED animation frame for the main
+    /// window — the anchor of the effects' steady ≤30 fps cadence
+    /// (`effects::anim_step`) and of the short bursts' (`effects::burst_step`).
     anim_requested_at: Option<std::time::Instant>,
     /// Per-window inline-image (sixel) layer on the MAIN device. Draws decoded
     /// images over the grid into `scene_view` (so CRT / corner-mask / summon
@@ -1283,8 +1281,9 @@ pub struct App {
     summon_anim: Option<std::time::Instant>,
     /// Start instant of the active caret flash+pulse animation, or None when idle.
     /// Set on every printable keystroke (re-armed each time); ends by wall clock
-    /// in `about_to_wait` or in the frame that reaches t ≥ 1. While Some it pumps
-    /// frames via Poll — but only after its first frame (`key_paint_due`).
+    /// in `about_to_wait` or in the frame that reaches t ≥ 1. While Some it is
+    /// owed paced frames (`effects::burst_step`) — but only after its first one,
+    /// the echo's (`key_paint_due`).
     caret_anim: Option<std::time::Instant>,
     /// Fallback paint deadline for the latest PTY-bound keystroke in the MAIN
     /// window (`KEY_ECHO_GRACE` after it). The keystroke does not paint; the echo
@@ -14836,45 +14835,23 @@ impl ApplicationHandler<AppEvent> for App {
         // animation term is gated on the main window being EFFECTIVELY VISIBLE
         // (shown + not occluded/minimized), having a GPU, and a healthy swapchain
         // (no acquire retry pending): a hidden, minimized or acquire-failing
-        // window must never Poll-render invisible frames (F8/F16/F17/F18). The
-        // caret burst starts pumping only after its first frame
-        // (`caret_drives_frames`). Poll is throttled to vsync by Fifo present.
-        // The dock/center re-assert counters only need `visible` (they move the
-        // window, they don't paint) and count down in RedrawRequested, so they
-        // are bounded. A pending (debounced) reflow never selects Poll — it is a
-        // single WaitUntil wake below. Effect animations are NOT here: they are
-        // paced by timed wakes just below.
+        // window must never Poll-render invisible frames (F8/F16/F17/F18). Poll
+        // is throttled to vsync by Fifo present, i.e. the UI thread sits in the
+        // acquire most of the time: only for the show animations, never for one
+        // that overlaps with typing. The dock/center re-assert counters only
+        // need `visible` (they move the window, they don't paint) and count down
+        // in RedrawRequested, so they are bounded. A pending (debounced) reflow
+        // never selects Poll — it is a single WaitUntil wake below. Effect
+        // animations and the short bursts (caret flash, cursor trail, bell,
+        // pulse) are NOT here: they are paced by timed wakes just below.
         let main_can_animate =
             main_visible && self.gpu.is_some() && self.acquire_retry.is_none();
         let main_pending = (main_can_animate
-            && (self.summon_anim.is_some()
-                || self.slide_anim.is_some()
-                || self.summon_pending
-                || self.trail.animating()
-                || self.bell_anim.is_some()
-                || self.pulse_anim.is_some()
-                || caret_drives_frames(self.caret_anim, self.key_paint_due)))
+            && (self.summon_anim.is_some() || self.slide_anim.is_some() || self.summon_pending))
             || (self.visible && (self.pending_dock_frames > 0 || self.pending_center_frames > 0));
         if main_pending {
             if let Some(w) = &self.window {
                 w.request_redraw();
-            }
-        }
-        // Detached windows animate under the SAME gates, PER WINDOW: a live
-        // caret-flash burst — only for windows that are not occluded/minimized
-        // and whose swapchain is healthy.
-        let detached_animates = |d: &crate::detached::DetachedWindow| {
-            !d.occluded
-                && d.acquire_retry.is_none()
-                && (d.trail.animating()
-                    || d.bell_anim.is_some()
-                    || d.pulse_anim.is_some()
-                    || caret_drives_frames(d.caret_anim, d.key_paint_due))
-        };
-        let detached_pending = self.detached.iter().any(detached_animates);
-        if detached_pending {
-            for dw in self.detached.iter().filter(|d| detached_animates(d)) {
-                dw.window.request_redraw();
             }
         }
         // Paced effect animation — CRT roll/flicker/jitter, animated grain, an
@@ -14906,14 +14883,31 @@ impl ApplicationHandler<AppEvent> for App {
             }
             false
         };
-        if next_anim(crate::effects::anim_step(
+        // …and the short bursts, at the display's rate (60 fps at most) by the
+        // same timed wakes (`burst_step`): the caret flash runs while the user
+        // types, so its frames must not hold the UI thread when the echo comes.
+        // One request stamp per window serves both paces.
+        let effect_due = next_anim(crate::effects::anim_step(
             continuous(self.main_focused) || self.glitch.active(now),
             main_can_animate,
             self.anim_requested_at,
             self.last_present_at,
             now,
             anim_interval,
-        )) {
+        ));
+        let burst = self.caret_anim.is_some()
+            || self.trail.animating()
+            || self.bell_anim.is_some()
+            || self.pulse_anim.is_some();
+        let burst_due = next_anim(crate::effects::burst_step(
+            burst_drives_frames(burst, self.key_paint_due),
+            main_can_animate,
+            self.anim_requested_at,
+            self.last_present_at,
+            now,
+            crate::effects::burst_interval(self.frame_interval),
+        ));
+        if effect_due || burst_due {
             if let Some(w) = &self.window {
                 w.request_redraw();
                 self.anim_requested_at = Some(now);
@@ -14921,14 +14915,29 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         for dw in &mut self.detached {
-            if next_anim(crate::effects::anim_step(
+            let can_animate = !dw.occluded && dw.acquire_retry.is_none();
+            let effect_due = next_anim(crate::effects::anim_step(
                 continuous(dw.focused) || dw.glitch.active(now),
-                !dw.occluded && dw.acquire_retry.is_none(),
+                can_animate,
                 dw.anim_requested_at,
                 dw.last_present_at,
                 now,
                 anim_interval,
-            )) {
+            ));
+            let burst = dw.caret_anim.is_some()
+                || dw.trail.animating()
+                || dw.bell_anim.is_some()
+                || dw.pulse_anim.is_some();
+            let burst_due = burst
+                && next_anim(crate::effects::burst_step(
+                    burst_drives_frames(burst, dw.key_paint_due),
+                    can_animate,
+                    dw.anim_requested_at,
+                    dw.last_present_at,
+                    now,
+                    crate::effects::burst_interval(dw.frame_interval()),
+                ));
+            if effect_due || burst_due {
                 dw.window.request_redraw();
                 dw.anim_requested_at = Some(now);
                 painted = true;
@@ -15112,7 +15121,7 @@ impl ApplicationHandler<AppEvent> for App {
 
         // `painted`: something above requested a one-off paint — run ONE Poll
         // iteration so macOS delivers it (see the fn doc), then settle.
-        let control_flow = if main_pending || settings_pending || detached_pending || painted {
+        let control_flow = if main_pending || settings_pending || painted {
             winit::event_loop::ControlFlow::Poll
         } else if let Some(d) = wake_at {
             // Wake exactly once at the soonest pending deadline instead of polling.
@@ -17375,8 +17384,8 @@ impl ApplicationHandler<AppEvent> for App {
                         // Trigger caret flash+pulse on printable keystrokes.
                         // Arm the shared burst clock when EITHER caret effect is on;
                         // each consumer is independently gated on its own toggle.
-                        // The burst starts pumping frames once its first frame
-                        // (the echo's) is painted — see `caret_drives_frames`.
+                        // The burst asks for frames once its first frame (the
+                        // echo's) is painted — see `burst_drives_frames`.
                         if self.caret_burst_on() && is_printable_keystroke(&bytes) {
                             self.caret_anim = Some(now);
                         }
@@ -17489,7 +17498,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 // This frame shows the latest keystroke's effect (echo or not), so
                 // its fallback paint is no longer owed; the caret burst may now
-                // pump frames (`caret_drives_frames`).
+                // ask for frames (`burst_drives_frames`).
                 self.key_paint_due = None;
                 // Re-assert the Dropdown dock AFTER the window is mapped: X11/KWin
                 // ignores a set_outer_position issued before the window is realized
@@ -22112,7 +22121,7 @@ mod scheduler_tests {
     //! The window itself can't run under `cargo test`, so every rule that keeps
     //! the loop at 0-CPU idle (or makes it wake) is a pure function tested here.
     use super::{
-        anim_expired, autohide_due, caret_drives_frames, focus_ask, main_finish_actions, main_tab_watched,
+        anim_expired, autohide_due, burst_drives_frames, focus_ask, main_finish_actions, main_tab_watched,
         next_acquire_retry, parked_size, perf_idle_decision, press_unminimizes, summon_reopens, toggle_action,
         AutohideDue, FocusAsk, IdleHud, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS, AUTOHIDE_GRAB_FAST_FOR,
         AUTOHIDE_GRAB_SLOW_RECHECK, FOCUS_CHURN_GRACE, KEY_ECHO_GRACE, RAISE_RETRY_WINDOW,
@@ -22436,15 +22445,14 @@ mod scheduler_tests {
     // ── keystroke → echo paint ───────────────────────────────────────────────
 
     #[test]
-    fn caret_burst_pumps_frames_only_after_its_first_paint() {
-        let now = Instant::now();
-        let due = Some(now + KEY_ECHO_GRACE);
-        // Armed by the key but not yet painted by the echo: no Poll frames
-        // (they would render the pre-echo frame the deferral avoids).
-        assert!(!caret_drives_frames(Some(now), due));
+    fn a_burst_asks_for_frames_only_after_the_echo_painted() {
+        let due = Some(Instant::now() + KEY_ECHO_GRACE);
+        // Armed by the key but not yet painted by the echo: no frames of its
+        // own (they would render the pre-echo frame the deferral avoids).
+        assert!(!burst_drives_frames(true, due));
         // The echo's frame cleared the deadline → the burst animates.
-        assert!(caret_drives_frames(Some(now), None));
-        assert!(!caret_drives_frames(None, None));
+        assert!(burst_drives_frames(true, None));
+        assert!(!burst_drives_frames(false, None));
     }
 
     #[test]
@@ -22631,11 +22639,11 @@ mod paint_choke_tests {
 
     #[test]
     fn no_new_raw_request_redraw_in_app() {
-        // 13 = request_main_paint def (1) + request_settings_paint def (1)
-        //    + about_to_wait animation/lifecycle drive (8: main/detached reflow
-        //      services, search refresh, main_pending, detached_pending,
-        //      settings_pending, and the PACED effect-animation frame for the
-        //      main window and for each detached window — `effects::anim_step`)
+        // 12 = request_main_paint def (1) + request_settings_paint def (1)
+        //    + about_to_wait animation/lifecycle drive (7: main/detached reflow
+        //      services, search refresh, main_pending, settings_pending, and the
+        //      PACED animation frame for the main window and for each detached
+        //      window — `effects::anim_step` / `burst_step`)
         //    + dock re-assert (1) + center re-assert (1)
         //    + the Settings window's first-frame nudge on a local `window`
         //      binding in `toggle_settings_window` (1).
@@ -22643,7 +22651,7 @@ mod paint_choke_tests {
         // place that decides another frame.
         assert_eq!(
             raw_calls(include_str!("app.rs")),
-            13,
+            12,
             "raw request_redraw count changed in app.rs — run scripts/check-paint-choke.sh"
         );
     }

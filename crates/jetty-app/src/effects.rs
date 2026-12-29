@@ -349,6 +349,35 @@ pub fn anim_step(
     }
 }
 
+/// A short BURST — the caret flash, the cursor trail, the visual bell, the
+/// command pulse — runs at the display's rate, but at most this fast.
+const BURST_FPS: f64 = 60.0;
+
+/// The frame interval of a short burst on a display that refreshes every
+/// `refresh`.
+pub fn burst_interval(refresh: Duration) -> Duration {
+    refresh.max(Duration::from_secs_f64(1.0 / BURST_FPS))
+}
+
+/// Pace a window's short bursts. They overlap with typing, so their frames must
+/// stay out of the echo's way: with Fifo and one frame in flight, a frame asked
+/// for sooner than a refresh after the last present blocks the UI thread in the
+/// swapchain acquire, and the echo that arrives meanwhile waits for the frame
+/// after it — pumped back to back, that added two refreshes to every key typed
+/// during a flash. So the next frame is due a full `interval` after whichever
+/// came last, the request or the present ([`anim_step`]'s half an interval still
+/// lands in that wait), and the UI thread sleeps in between.
+pub fn burst_step(
+    animating: bool,
+    can_animate: bool,
+    last_request: Option<Instant>,
+    last_present: Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> AnimWake {
+    anim_step(animating, can_animate, last_request.max(last_present), None, now, interval)
+}
+
 // ── Event glitch ────────────────────────────────────────────────────────────
 
 /// A glitch burst lasts this long…
@@ -734,6 +763,30 @@ mod tests {
             let fps = frames as f64 / 10.0;
             assert!((fps - expect_fps).abs() <= 0.5, "cpu={cpu}: {fps} fps");
         }
+    }
+
+    #[test]
+    fn a_burst_runs_at_the_refresh_rate_up_to_60_fps() {
+        let ms = Duration::from_micros;
+        assert_eq!(burst_interval(ms(6_944)), Duration::from_secs_f64(1.0 / 60.0), "144 Hz");
+        assert_eq!(burst_interval(ms(33_333)), ms(33_333), "30 Hz");
+    }
+
+    #[test]
+    fn a_burst_frame_waits_out_the_refresh_of_the_last_present() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let iv = burst_interval(ms(16));
+        assert_eq!(burst_step(false, true, None, None, now, iv), AnimWake::Idle, "nothing animates");
+        assert_eq!(burst_step(true, false, None, None, now, iv), AnimWake::Idle, "hidden/occluded window");
+        assert_eq!(burst_step(true, true, None, None, now, iv), AnimWake::PaintNow, "never painted");
+        // The echo's frame was presented 9 ms ago: rendering now would block in
+        // the acquire until it is on screen.
+        let echo = now - ms(9);
+        assert_eq!(burst_step(true, true, Some(echo - ms(3)), Some(echo), now, iv), AnimWake::At(echo + iv));
+        assert_eq!(burst_step(true, true, None, Some(now - iv), now, iv), AnimWake::PaintNow, "due");
+        // A request the window system still owes a frame for is not repeated.
+        assert_eq!(burst_step(true, true, Some(now), Some(now - ms(90)), now, iv), AnimWake::At(now + iv));
     }
 
     #[test]

@@ -309,6 +309,22 @@ same latency test read 51.7–84.7 → 3.0–3.9 ms (p50). Idle stays at 0 ms CP
 0 context switches and 0 frames per 10 s, shown, hidden and re-shown (the
 owner's config, nested).
 
+### Typing over an animation
+
+The caret flash (on by default) runs exactly while the user types. Drawn back to
+back it kept the UI thread in the vsync wait, so an echo missed the frame being
+drawn and queued behind it. The short bursts — caret flash, cursor trail, bell,
+command pulse — now ask for each frame with one timed wake, a refresh after the
+last present (60 fps at most, `effects::burst_step`); the thread sleeps in between.
+
+Nested kwin_wayland at 60 Hz + lavapipe, default config, keypress→pre-present:
+
+| | before | after | flash off |
+|---|---|---|---|
+| a key every 90 ms, p50 | 31.4 ms | **6.3–7.4 ms** | 6.6–7.1 ms |
+| … p99 | 34.5 ms | **16.4–16.7 ms** | 18.0–19.2 ms |
+| a key every 200 ms, `caret_flash_ms = 400`, p50 | 31.5 ms | **6.6 ms** | |
+
 ## Where we lead vs. match vs. must improve
 
 - **Lead (architecture already gives us the edge):**
