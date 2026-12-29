@@ -11094,12 +11094,15 @@ impl App {
             ToggleAction::Show => self.set_visibility(true, event_loop),
             ToggleAction::Hide => self.set_visibility(false, event_loop),
             ToggleAction::Raise => {
-                self.raise_attempt_at = Some(now);
                 // The already-visible branch of `set_visibility(true)` is exactly
                 // a raise: it cancels a scheduled auto-hide, focuses and repaints
                 // — and brings back a minimized window, which is "visible" but
                 // off screen (`jetty_platform::activate_window`).
                 self.set_visibility(true, event_loop);
+                // Stamped last: on Wayland the raise is a hide and a fresh
+                // summon, which clear the stamp. A compositor that does not focus
+                // the new window then never got the hide of the next press.
+                self.raise_attempt_at = Some(now);
             }
         }
     }
@@ -21416,6 +21419,19 @@ mod close_last_tab_tests {
         let spawn = body.find("if self.tabs.is_empty() && self.new_tab_with_cwd(None)").expect("the fresh tab");
         let show = body.find(" show(win);").expect("the show");
         assert!(spawn < show);
+    }
+
+    /// Tripwire: F9's raise is stamped after the summon it runs. On Wayland that
+    /// one closes the window and opens it afresh, which clears the stamp — and a
+    /// compositor that does not focus the new window got yet another one with
+    /// every press, never the hide.
+    #[test]
+    fn a_raise_is_stamped_after_the_summon_that_clears_the_stamp() {
+        let body = body_of(include_str!("app.rs"), "fn toggle_visibility(&mut self");
+        let raise = &body[body.find("ToggleAction::Raise =>").expect("the raise")..];
+        let summon = raise.find("self.set_visibility(true, event_loop);").expect("the summon");
+        let stamp = raise.find("self.raise_attempt_at = Some(now);").expect("the stamp");
+        assert!(summon < stamp);
     }
 
     /// Tripwire: `jetty --new-tab` / `-e` reaching a JeTTY that waits with no
