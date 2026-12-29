@@ -145,13 +145,15 @@ pub fn get_primary() -> Option<String> {
 }
 
 /// The native Wayland clipboard: smithay-clipboard's data-device client on
-/// winit's own `wl_display`, driven from a thread of its own so that a paste
+/// winit's own `wl_display`, read from a thread of its own so that a paste
 /// waits at most [`READ_TIMEOUT`]. smithay-clipboard's read blocks until the app
 /// that owns the selection has sent all of it, and a frozen app never does —
-/// that froze every JeTTY window until the app came back or died.
+/// that froze every JeTTY window until the app came back or died. A copy never
+/// waits, and goes out from the UI thread: queued behind such a read it did not
+/// reach the compositor before the frozen app came back.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))))]
 mod wayland {
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
     use super::Selection;
@@ -160,21 +162,20 @@ mod wayland {
     /// same 4 s arboard's X11 read gives the owner to start.
     pub const READ_TIMEOUT: Duration = Duration::from_secs(4);
 
-    /// What the clipboard thread drives: smithay-clipboard ([`Native`]), or a
-    /// stand-in in the tests.
+    /// The clipboard behind it: smithay-clipboard ([`Native`]), or a stand-in
+    /// in the tests.
     pub trait Backend {
+        /// Never blocks; may run while another thread is in `load`.
         fn store(&self, sel: Selection, text: String);
+        /// Called from one thread only, the clipboard thread.
         fn load(&self, sel: Selection) -> Option<String>;
     }
 
-    enum Request {
-        Store(Selection, String),
-        Load(Selection),
-    }
-
-    /// The UI thread's end of the clipboard thread.
+    /// The UI thread's end: it copies through `backend` itself, and asks the
+    /// clipboard thread to read.
     pub struct Clipboard {
-        requests: mpsc::Sender<Request>,
+        backend: Arc<dyn Backend + Send + Sync>,
+        reads: mpsc::Sender<Selection>,
         replies: mpsc::Receiver<Option<String>>,
         timeout: Duration,
         /// A read gave up waiting and still runs on the clipboard thread: until
@@ -184,32 +185,30 @@ mod wayland {
     }
 
     impl Clipboard {
-        /// Serve `backend` from a thread of its own (it ends with this end), a
+        /// Read `backend` from a thread of its own (it ends with this end), a
         /// read waiting at most `timeout`. `None` when no thread can start.
-        pub fn spawn<B: Backend + Send + 'static>(backend: B, timeout: Duration) -> Option<Self> {
-            let (requests, rx) = mpsc::channel();
+        pub fn spawn<B: Backend + Send + Sync + 'static>(backend: B, timeout: Duration) -> Option<Self> {
+            let backend: Arc<dyn Backend + Send + Sync> = Arc::new(backend);
+            let (reads, rx) = mpsc::channel();
             let (tx, replies) = mpsc::channel();
+            let read_from = Arc::clone(&backend);
             std::thread::Builder::new()
                 .name("jetty-clipboard".into())
                 .spawn(move || {
-                    for request in rx {
-                        match request {
-                            Request::Store(sel, text) => backend.store(sel, text),
-                            Request::Load(sel) => {
-                                if tx.send(backend.load(sel)).is_err() {
-                                    break;
-                                }
-                            }
+                    for sel in rx {
+                        if tx.send(read_from.load(sel)).is_err() {
+                            break;
                         }
                     }
                 })
                 .ok()?;
-            Some(Clipboard { requests, replies, timeout, stalled: false })
+            Some(Clipboard { backend, reads, replies, timeout, stalled: false })
         }
 
-        /// Make `text` the `sel` selection. Never waits.
+        /// Make `text` the `sel` selection. Never waits, not even for a read
+        /// that hangs.
         pub fn store(&self, sel: Selection, text: String) {
-            let _ = self.requests.send(Request::Store(sel, text));
+            self.backend.store(sel, text);
         }
 
         /// The text of the `sel` selection: `None` when there is none, it is
@@ -219,7 +218,7 @@ mod wayland {
                 self.replies.try_recv().ok()?;
                 self.stalled = false;
             }
-            self.requests.send(Request::Load(sel)).ok()?;
+            self.reads.send(sel).ok()?;
             match self.replies.recv_timeout(self.timeout) {
                 Ok(text) => text,
                 Err(_) => {
@@ -237,6 +236,15 @@ mod wayland {
         /// Keeps winit's `wl_display` connected while `clipboard` uses it.
         _display: winit::event_loop::OwnedDisplayHandle,
     }
+
+    // SAFETY: smithay-clipboard's `Clipboard` is not `Sync` only for the receiver
+    // of its worker's replies. As [`Backend`] demands, one thread reads (`load`
+    // is all that touches the receiver), and `store` from another one meanwhile
+    // sends on a calloop channel — an `mpsc::Sender` and an `Arc`ed eventfd, both
+    // `Sync`. Checked in 0.7.2, which Cargo.toml pins; its worker, too, serves a
+    // store while a read waits. A second client would be safe without this, at
+    // the price of a second thread woken by every key and pointer event.
+    unsafe impl Sync for Native {}
 
     impl Native {
         /// The clipboard of `display` when it is a Wayland display; `None` on
@@ -445,15 +453,24 @@ mod wayland_tests {
         // …and while that read still hangs, the next one gives up at once
         // instead of queueing behind it.
         assert_eq!(cb.load(Selection::Clipboard), None);
-        // A copy still goes through, once the hung read is over.
+        // A copy goes out all the same: queued behind the hung read, it reached
+        // no other app before the frozen one came back.
         cb.store(Selection::Clipboard, "copied".into());
+        assert_eq!(stored.try_recv(), Ok((Selection::Clipboard, "copied".to_string())));
 
         // The owner comes back: its late answer is dropped, never pasted.
         answer.send(Some("late".into())).unwrap();
-        assert_eq!(stored.recv_timeout(wait), Ok((Selection::Clipboard, "copied".to_string())));
-        assert!(asked.try_recv().is_err(), "no read was queued behind the hung one");
         answer.send(Some("two".into())).unwrap();
-        assert_eq!(cb.load(Selection::Clipboard).as_deref(), Some("two"));
+        let mut pasted = None;
+        for _ in 0..1000 {
+            pasted = cb.load(Selection::Clipboard);
+            if pasted.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5)); // the late answer is on its way
+        }
+        assert_eq!(pasted.as_deref(), Some("two"));
+        assert_eq!(asked.try_iter().count(), 1, "no read was queued behind the hung one");
     }
 }
 
