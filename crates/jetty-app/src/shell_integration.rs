@@ -114,9 +114,15 @@ fi
 /// after a failure as failed. Without that flag (bash < 4.4, `promptvars` off,
 /// or a `PS0` replaced since) every prompt after the first reports, as before.
 /// Registers via bash-preexec's `precmd_functions` when present, else PREPENDS
-/// to a scalar or array `PROMPT_COMMAND` so `$?` on the first line is the user
+/// to `PROMPT_COMMAND` so `$?` on the first line is the user
 /// command's true exit status — and returns it, so the user's own
-/// `PROMPT_COMMAND` hooks after ours still see it. Registered as
+/// `PROMPT_COMMAND` hooks after ours still see it. On bash >= 5.1 always as an
+/// array element: bash keeps `PIPESTATUS` between elements (inside one string
+/// our hook reset it: starship's pipestatus), and never exports an array — an
+/// exported string handed our hook to every bash and tmux started from the
+/// tab, where the function is missing and each prompt printed an error. Older
+/// ones know no array there: the string is un-exported for the same reason.
+/// Nothing at all where a profile made `PROMPT_COMMAND` readonly. Registered as
 /// `_jetty_precmd && :`: the left side of `&&` is exempt from the ERR trap
 /// (and `set -e`), which a failing hook of its own fired again at every
 /// prompt after a failure. The A mark carries
@@ -135,7 +141,8 @@ if [[ $- == *i* && -n "${JETTY-}" && -z "${_jetty_bash_loaded:-}" ]]; then
   # empty line or ^C at the prompt. Ours sends C and (promptvars on) sets
   # _jetty_ran through an array subscript that expands to nothing.
   _jetty_ps0=$'\033]133;C\007'
-  if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) && shopt -q promptvars; then
+  _jetty_bash=$(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))
+  if (( _jetty_bash >= 404 )) && shopt -q promptvars; then
     _jetty_ps0+='${_jetty_nul[_jetty_ran=1]-}'
     _jetty_flags_runs=1
   fi
@@ -149,18 +156,26 @@ if [[ $- == *i* && -n "${JETTY-}" && -z "${_jetty_bash_loaded:-}" ]]; then
     printf '\033]133;A;redraw=0\007'
     return "$ret"                                   # PROMPT_COMMAND hooks after ours see it too
   }
+  _jetty_readonly="$(readonly -p) "   # a `declare -r NAME=…` line each
   if [[ -n "${__bp_imported:-}" || -n "${bash_preexec_imported:-}" ]]; then
     # bash-preexec present: register through its array (it preserves $?).
     precmd_functions+=(_jetty_precmd)
-  elif [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a "* ]]; then
-    # bash 5.1+ array PROMPT_COMMAND: prepend our element. `&& :` keeps the
-    # status it returns from firing an ERR trap (the list's $? is still it).
+  elif [[ "$_jetty_readonly" == *' PROMPT_COMMAND'[$'=\n ']* ]]; then
+    _jetty_ps0=   # a hardened profile's: no hook, so no marks — and no error
+  elif (( _jetty_bash >= 501 )); then
+    # An element of its own, also before a plain string: that keeps PIPESTATUS
+    # for the hooks after it, and an array is never exported to child shells.
+    # `&& :` keeps the status ours returns from firing an ERR trap (the list's
+    # $? is still it).
     PROMPT_COMMAND=('_jetty_precmd && :' "${PROMPT_COMMAND[@]}")
   else
-    # Scalar PROMPT_COMMAND: prepend, preserving any existing value.
     PROMPT_COMMAND="_jetty_precmd && :${PROMPT_COMMAND:+$'\n'$PROMPT_COMMAND}"
+    export -n PROMPT_COMMAND   # a child shell has no _jetty_precmd
   fi
-  [[ "${PS0-}" == *$'\033]133;C'* ]] || PS0+=$_jetty_ps0
+  if [[ "${PS0-}" != *$'\033]133;C'* && "$_jetty_readonly" != *' PS0'[$'=\n ']* ]]; then
+    PS0+=$_jetty_ps0
+  fi
+  unset _jetty_readonly _jetty_bash
 fi
 "#;
 
@@ -237,7 +252,8 @@ fi
 /// changed, exported for it (`$JETTY_BASH_UNEXPORT`) — then reads the startup
 /// files bash would have: for a login shell `/etc/profile` and the first of
 /// `~/.bash_profile`, `~/.bash_login`, `~/.profile`; else the system bashrc
-/// and `~/.bashrc`. Then `jetty.bash`, which stands down when the rc line
+/// and `~/.bashrc`. Then it binds Tab in vi mode again, which POSIX mode took
+/// away, and loads `jetty.bash`, which stands down when the rc line
 /// loaded it. bash can't be asked which system bashrc it was built with: the
 /// first there of the distributions' three (Fedora's, sourced by its
 /// `~/.bashrc` too, guards against a second time).
@@ -259,6 +275,19 @@ else
     [[ -r "$_jetty_rc" ]] && { builtin source "$_jetty_rc"; break; }
   done
   [[ -r ~/.bashrc ]] && builtin source ~/.bashrc
+fi
+# Starting in POSIX mode bound Tab in readline's vi-insert keymap to insert
+# itself, and since bash 5.1 leaving that mode does not bind it back. Only now:
+# the first `bind` reads the inputrc, which the files above may have named. A Tab
+# of the user's own stays: `bind -q` names five keys that insert themselves, and
+# without those before it (in a subshell) Tab is the first — the whole list, from
+# `bind -p`, takes 1.5 ms.
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501 )) && ! builtin shopt -oq posix; then
+  _jetty_rc="$(
+    for _jetty_rc in a b c d e f g h; do builtin bind -m vi-insert -r "\C-$_jetty_rc"; done 2>/dev/null
+    builtin bind -m vi-insert -q self-insert 2>/dev/null
+  )"
+  [[ "$_jetty_rc" != *'"\C-i"'* ]] || builtin bind -m vi-insert '"\C-i": complete' 2>/dev/null
 fi
 builtin unset _jetty_rc
 [[ -r "${JETTY_SHELL_INTEGRATION_DIR-}/jetty.bash" ]] && builtin source "$JETTY_SHELL_INTEGRATION_DIR/jetty.bash"
@@ -426,8 +455,9 @@ mod tests {
     #[test]
     fn bash_is_non_destructive() {
         // Never installs a DEBUG trap at all (so nothing existing is clobbered);
-        // registers via bash-preexec's array when present, else prepends to a
-        // scalar or array PROMPT_COMMAND (preserving any existing value).
+        // registers via bash-preexec's array when present, else prepends to
+        // PROMPT_COMMAND, preserving any existing value: an element of its own
+        // from bash 5.1 on, a line of the string before.
         assert!(
             BASH.lines()
                 .filter(|l| !l.trim_start().starts_with('#'))
@@ -435,13 +465,14 @@ mod tests {
             "no code line may install/replace a trap"
         );
         assert!(BASH.contains("precmd_functions+=(_jetty_precmd)"), "bash-preexec path");
-        assert!(BASH.contains("declare -a "), "handles array-typed PROMPT_COMMAND");
+        assert!(BASH.contains(r#"PROMPT_COMMAND=('_jetty_precmd && :' "${PROMPT_COMMAND[@]}")"#), "keeps the elements");
         assert!(BASH.contains("${PROMPT_COMMAND:+"), "preserves an existing scalar PROMPT_COMMAND");
         assert!(BASH.contains("133;D;%s"), "emits the D exit-code mark");
         // C comes from PS0, APPENDED (an existing PS0 keeps working) and guarded
         // against sourcing twice.
         assert!(BASH.contains(r"_jetty_ps0=$'\033]133;C\007'"), "C mark via PS0");
-        assert!(BASH.contains(r#"[[ "${PS0-}" == *$'\033]133;C'* ]] || PS0+=$_jetty_ps0"#), "appended, idempotent");
+        assert!(BASH.contains(r#"if [[ "${PS0-}" != *$'\033]133;C'* &&"#), "once");
+        assert!(BASH.contains("    PS0+=$_jetty_ps0\n"), "appended");
         // readline repaints only a multi-line prompt's last line after a resize.
         assert!(BASH.contains(r"133;A;redraw=0"), "the A mark tells JeTTY not to wipe");
     }
@@ -977,12 +1008,14 @@ mod tests {
 
     /// The injected bash is the bash that would have started: the same
     /// options, and the same variables, exported or not — POSIX mode's own
-    /// defaults for `HISTFILE` and `MAILCHECK` included.
+    /// defaults for `HISTFILE` and `MAILCHECK` included — and the same keys, in
+    /// emacs and in vi mode, where POSIX mode had made Tab insert itself.
     #[cfg(unix)]
     #[test]
     fn auto_bash_is_the_bash_that_would_have_started() {
         let script = concat!(
-            "printf 'BEGIN-%s\\n' DUMP; shopt -p; set +o; declare -p HISTFILE MAILCHECK; export -p; printf 'END-%s\\n' DUMP\n",
+            "printf 'BEGIN-%s\\n' DUMP; shopt -p; set +o; declare -p HISTFILE MAILCHECK; export -p; ",
+            "for m in emacs vi-insert vi-command; do bind -m $m -p; bind -m $m -s; done; bind -v; printf 'END-%s\\n' DUMP\n",
             "exit\n",
         );
         let dump = |text: &str| {
@@ -992,14 +1025,61 @@ mod tests {
             let lines = dump.lines().filter(|l| !l.contains(DIR_VAR));
             lines.map(|l| l.replace(|c: char| c.is_ascii_digit(), "")).collect::<Vec<_>>()
         };
-        let Some(plain) = run_rc_in_pty(BASHES, &["-i"], "dumb", "true\n", script) else {
+        // Bindings of the user's own stay — also from an inputrc that only
+        // their `.bashrc` names, which readline must not have read before.
+        let rcs = [
+            "true\n",
+            "set -o vi\n",
+            "set -o vi\nbind -m vi-insert '\"\\t\": menu-complete'\n",
+            "printf 'set keymap vi-insert\\n\"\\\\t\": dynamic-complete-history\\n' > keys; export INPUTRC=$PWD/keys\n",
+        ];
+        for rc in rcs {
+            let Some(plain) = run_rc_in_pty(BASHES, &["-i"], "dumb", rc, script) else {
+                eprintln!("no bash — skipped");
+                return;
+            };
+            let injected = run_injected_in_pty(BASHES, &["-i"], "dumb", rc, script).unwrap();
+            let plain = dump(&plain);
+            assert!(plain.iter().any(|l| l.starts_with("declare -i MAILCHECK=")), "{plain:?}");
+            assert!(plain.iter().any(|l| l.starts_with("\"\\C-i\": ")), "the keymaps are in it: {plain:?}");
+            assert_eq!(dump(&injected), plain, "{rc:?}");
+        }
+        // The user's `snip<Tab>` in vi mode, for real.
+        let text = run_injected_in_pty(BASHES, &["-i"], "dumb", "set -o vi\n", "echo snip\t\nexit\n").unwrap();
+        assert!(text.contains("echo snippet"), "Tab completes:\n{text}");
+    }
+
+    /// The user's prompt hooks run as in the bash without us: with the
+    /// `PIPESTATUS` of the last pipeline (bash >= 5.1, whose `PROMPT_COMMAND`
+    /// may be an array), and a `PROMPT_COMMAND` they export hands nothing of
+    /// ours to a bash started from the tab, which has no `_jetty_precmd` — it
+    /// printed an error at every prompt there. One a hardened profile made
+    /// readonly is left alone, without a word; so is `PS0`.
+    #[cfg(unix)]
+    #[test]
+    fn auto_bash_leaves_the_users_prompt_hooks_as_they_were() {
+        let hook = "pc() { local p=\"${PIPESTATUS[*]}\"; echo \"<PIPE=$p>\"; }\nPROMPT_COMMAND=pc\n";
+        let script = format!("{PRINT_BASH_VERSION}false | true | false\nexit\n");
+        let Some(text) = run_injected_in_pty(BASHES, &["-i"], "dumb", hook, &script) else {
             eprintln!("no bash — skipped");
             return;
         };
-        let injected = run_injected_in_pty(BASHES, &["-i"], "dumb", "true\n", script).unwrap();
-        let plain = dump(&plain);
-        assert!(plain.iter().any(|l| l.starts_with("declare -i MAILCHECK=")), "{plain:?}");
-        assert_eq!(dump(&injected), plain);
+        let version = bash_version(&text);
+        assert!(text.contains("\x1b]133;D;1\x07"), "our hook saw it fail:\n{text}");
+        if version >= 501 {
+            assert!(text.contains("<PIPE=1 0 1>"), "{text}");
+        }
+        for export in ["export PROMPT_COMMAND=\"history -a; ${PROMPT_COMMAND-}\"\n", "export PROMPT_COMMAND\n"] {
+            let script = "bash --norc -i\nenv | grep -c _jetty_precmd\necho NESTED${#}\nexit\nexit\n";
+            let text = run_injected_in_pty(BASHES, &["-i"], "dumb", export, script).unwrap();
+            assert!(text.contains("NESTED0") && !text.contains("not found"), "{export:?}:\n{text}");
+            assert!(text.contains("\n0\r"), "nothing of ours in its environment ({export:?}):\n{text}");
+        }
+        for rc in ["readonly PROMPT_COMMAND=':'\n", "readonly PS0=''\n", "readonly PS0\n"] {
+            let text = run_injected_in_pty(BASHES, &["-i"], "dumb", rc, "false\nexit\n").unwrap();
+            assert!(!text.contains("readonly variable"), "{rc:?}:\n{text}");
+            assert_eq!(text.contains("\x1b]133;A"), rc.contains("PS0"), "{rc:?}:\n{text}");
+        }
     }
 
     #[test]
