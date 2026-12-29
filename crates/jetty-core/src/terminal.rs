@@ -932,7 +932,8 @@ enum Scan {
     /// An APC that is NOT `_G…` (some other APC use): skip to the terminator,
     /// accumulate nothing, emit nothing.
     ApcOther,
-    /// Inside `ESC [ >`, `ESC [ <` or `ESC [ =` — a kitty keyboard-protocol
+    /// Inside `ESC [ !` — DECSTR, if a `p` ends it — or inside `ESC [ >`,
+    /// `ESC [ <` or `ESC [ =`: a kitty keyboard-protocol
     /// candidate (`CSI > Ps u` push, `CSI < Ps u` pop, `CSI = Ps ; Pm u` set),
     /// read so JeTTY can mirror each screen's flag-stack DEPTH (`kbd_depth`;
     /// alacritty keeps the stacks private). `n` = the first parameter
@@ -1926,6 +1927,7 @@ impl Terminal {
             return;
         }
         self.kitty_keyboard = enabled;
+        self.vt.kitty_keyboard = enabled;
         self.term.set_options(self.config());
         self.kbd_cleared();
     }
@@ -2226,8 +2228,9 @@ impl Terminal {
                         0x50 => Scan::DcsParams { p2: 0, field: 0, inter: false }, // 'P' opens a DCS
                         0x5f => Scan::ApcIntro,        // '_' opens an APC (Kitty graphics)
                         // '[' opens a CSI. A kitty keyboard push/pop/set is always
-                        // followed (the flag-stack mirror, `kbd_depth`).
-                        0x5b if matches!(bytes.get(i + 1), Some(b'<' | b'=' | b'>')) => {
+                        // followed (the flag-stack mirror, `kbd_depth`), and so is
+                        // a soft reset, which vte drops.
+                        0x5b if matches!(bytes.get(i + 1), Some(b'<' | b'=' | b'>' | b'!')) => {
                             self.scan = Scan::KbdCsi { marker: bytes[i + 1], n: 0, seps: 0, odd: false };
                             i += 2;
                             continue;
@@ -2341,8 +2344,9 @@ impl Terminal {
                         b';' | b':' if !params.contains(&b'?') => {
                             self.scan = Scan::Repeat { n: decset_param(&params[..len as usize]), more: true };
                         }
-                        // A kitty keyboard push/pop/set (its marker comes first).
-                        b'<' | b'=' | b'>' if len == 0 => {
+                        // A kitty keyboard push/pop/set (its marker comes first),
+                        // or a soft reset.
+                        b'<' | b'=' | b'>' | b'!' if len == 0 => {
                             self.scan = Scan::KbdCsi { marker: b, n: 0, seps: 0, odd: false };
                         }
                         // vte executes C0 controls and ignores DEL / high bytes
@@ -2407,8 +2411,12 @@ impl Terminal {
                             let seps = seps.saturating_add(1);
                             self.scan = Scan::KbdCsi { marker, n, seps, odd: odd || seps >= 30 };
                         }
-                        b'u' => {
+                        b'u' if marker != b'!' => {
                             start = self.kitty_kbd_csi(bytes, start, i, marker, n, odd);
+                            self.scan = Scan::Ground;
+                        }
+                        b'p' if marker == b'!' && n == 0 && seps == 0 && !odd => {
+                            start = self.soft_reset(bytes, start, i);
                             self.scan = Scan::Ground;
                         }
                         // XTVERSION (`CSI > q`, `CSI > 0 q`), which vte drops.
@@ -3241,6 +3249,18 @@ impl Terminal {
         self.apply_pending_sync();
         let reply = format!("\x1bP>|JeTTY({})\x1b\\", crate::pty::advertised_version());
         let _ = self.reply_tx.send(reply.into_bytes());
+        i + 1
+    }
+
+    /// DECSTR (`CSI ! p`, final byte at `bytes[i]`), the soft reset `tput init`
+    /// and `reset` send, which vte drops: run in its place in the stream (a
+    /// synchronized update applied first). Returns the new `start`.
+    #[cold]
+    #[inline(never)]
+    fn soft_reset(&mut self, bytes: &[u8], start: usize, i: usize) -> usize {
+        self.advance_slice(&bytes[start..=i]);
+        self.apply_pending_sync();
+        crate::handler::soft_reset(&mut self.term, &mut self.vt);
         i + 1
     }
 

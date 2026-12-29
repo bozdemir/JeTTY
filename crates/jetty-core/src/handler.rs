@@ -9,6 +9,12 @@
 //! The corrections:
 //! * DCH (`CSI Ps P`) with a count past the end of the line erased the cells
 //!   LEFT of the cursor too; the count is clamped to the cells that remain.
+//! * ED 1 with the cursor on the second row left the first one standing.
+//! * DECOM (`CSI ? 6 l` too) and DECALN move the cursor home, and DECALN drops
+//!   the margins; DECSTR (`CSI ! p`), which vte drops, resets what it does in
+//!   xterm ([`soft_reset`]).
+//! * `CSI ? u` answers with the kitty keyboard flags in use: alacritty reports
+//!   the top of its stack, which a `CSI = … u` leaves as it was.
 //! * DCH / ICH / ECH / EL / ED through half of a wide char erase all of it (as
 //!   xterm, VTE and kitty do): an orphaned first half drew its glyph over the
 //!   next cell, an orphaned second half put the drawn cursor a cell off.
@@ -40,14 +46,14 @@
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::Column;
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode, PrivateMode, Rgb,
-    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedMode, NamedPrivateMode, PrivateMode,
+    Rgb, ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -93,6 +99,9 @@ pub(crate) struct VtState {
     pub(crate) mouse_x10: bool,
     /// DECSET 1015: urxvt decimal mouse encoding.
     pub(crate) mouse_urxvt: bool,
+    /// The kitty keyboard protocol is on (`Terminal::set_kitty_keyboard`):
+    /// `CSI ? u` is answered. The user's setting: a reset keeps it.
+    pub(crate) kitty_keyboard: bool,
     /// The fill bank: cells the output may still write by filling the screen
     /// ([`FILL_PER_BYTE`], [`FILL_MAX`]). It is what bounds a synchronized
     /// update too, whose 2 MiB vte replays in one piece. A reset keeps it.
@@ -101,7 +110,14 @@ pub(crate) struct VtState {
 
 impl VtState {
     pub(crate) fn new(rows: usize) -> VtState {
-        VtState { region: (0, rows as i32), reverse: false, mouse_x10: false, mouse_urxvt: false, fill: FILL_MAX }
+        VtState {
+            region: (0, rows as i32),
+            reverse: false,
+            mouse_x10: false,
+            mouse_urxvt: false,
+            kitty_keyboard: false,
+            fill: FILL_MAX,
+        }
     }
 
     /// `bytes` of output arrived.
@@ -161,6 +177,35 @@ pub(crate) fn parse<T, R>(
         *st = after;
     }
     r
+}
+
+/// DECSTR (`CSI ! p`): what xterm's soft reset resets — the margins, insert,
+/// origin and autowrap mode, the cursor's visibility and shape, application
+/// cursor keys and keypad, the rendition, the character sets and the saved
+/// cursor. The screen, the cursor's place and what a program asked of the mouse
+/// stay.
+pub(crate) fn soft_reset<T: EventListener>(term: &mut Term<T>, st: &mut VtState) {
+    for mode in [NamedPrivateMode::Origin, NamedPrivateMode::CursorKeys] {
+        Handler::unset_private_mode(term, PrivateMode::Named(mode));
+    }
+    for mode in [NamedPrivateMode::ShowCursor, NamedPrivateMode::LineWrap] {
+        Handler::set_private_mode(term, PrivateMode::Named(mode));
+    }
+    Handler::unset_mode(term, Mode::Named(NamedMode::Insert));
+    Handler::unset_keypad_application_mode(term);
+    Handler::set_cursor_style(term, None);
+    Handler::terminal_attribute(term, Attr::Reset);
+    for g in [CharsetIndex::G0, CharsetIndex::G1, CharsetIndex::G2, CharsetIndex::G3] {
+        Handler::configure_charset(term, g, StandardCharset::Ascii);
+    }
+    Handler::set_active_charset(term, CharsetIndex::G0);
+    // Setting the margins moves the cursor; this does not.
+    let (point, wrap) = (term.grid().cursor.point, term.grid().cursor.input_needs_wrap);
+    Handler::set_scrolling_region(term, 1, None);
+    st.region = (0, term.screen_lines() as i32);
+    let grid = term.grid_mut();
+    (grid.cursor.point, grid.cursor.input_needs_wrap) = (point, wrap);
+    grid.saved_cursor = Default::default();
 }
 
 /// The corrections' state, as [`parse`] published it.
@@ -292,7 +337,6 @@ impl<T: EventListener> Handler for Vt<T> {
         fn text_area_size_pixels(&mut self);
         fn text_area_size_chars(&mut self);
         fn set_mouse_cursor_icon(&mut self, icon: CursorIcon);
-        fn report_keyboard_mode(&mut self);
         fn push_keyboard_mode(&mut self, mode: KeyboardModes);
         fn pop_keyboard_modes(&mut self, to_pop: u16);
         fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior);
@@ -336,12 +380,30 @@ impl<T: EventListener> Handler for Vt<T> {
         // paid for from the fill bank, and dropped when it cannot be.
         let cells = (self.0.columns() * self.0.screen_lines()).min(FILL_MAX as usize);
         let mut st = state();
-        if (st.fill as usize) < cells {
+        if st.fill as usize >= cells {
+            st.pay_fill(cells);
+            set_state(st);
+            Handler::decaln(&mut self.0);
+        }
+        // The margins go, and the cursor moves home.
+        Handler::set_scrolling_region(&mut self.0, 1, None);
+        self.full_region();
+    }
+
+    fn report_keyboard_mode(&mut self) {
+        if !state().kitty_keyboard {
             return;
         }
-        st.pay_fill(cells);
-        set_state(st);
-        Handler::decaln(&mut self.0);
+        let mode = self.0.mode();
+        let bits = [
+            TermMode::DISAMBIGUATE_ESC_CODES,
+            TermMode::REPORT_EVENT_TYPES,
+            TermMode::REPORT_ALTERNATE_KEYS,
+            TermMode::REPORT_ALL_KEYS_AS_ESC,
+            TermMode::REPORT_ASSOCIATED_TEXT,
+        ];
+        let flags = bits.iter().enumerate().fold(0, |f, (i, &m)| f | u8::from(mode.contains(m)) << i);
+        self.send(format!("\x1b[?{flags}u").into_bytes());
     }
 
     fn reverse_index(&mut self) {
@@ -397,7 +459,8 @@ impl<T: EventListener> Handler for Vt<T> {
 
     fn reset_state(&mut self) {
         Handler::reset_state(&mut self.0);
-        set_state(VtState { fill: state().fill, ..VtState::new(self.0.screen_lines()) });
+        let VtState { kitty_keyboard, fill, .. } = state();
+        set_state(VtState { kitty_keyboard, fill, ..VtState::new(self.0.screen_lines()) });
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
@@ -446,8 +509,11 @@ impl<T: EventListener> Handler for Vt<T> {
             }
             _ => {
                 Handler::unset_private_mode(&mut self.0, mode);
-                if mode == PrivateMode::Named(NamedPrivateMode::ColumnMode) {
-                    self.full_region();
+                match mode {
+                    PrivateMode::Named(NamedPrivateMode::ColumnMode) => self.full_region(),
+                    // As setting it does (alacritty homes the cursor there).
+                    PrivateMode::Named(NamedPrivateMode::Origin) => Handler::goto(&mut self.0, 0, 0),
+                    _ => {}
                 }
             }
         }
@@ -511,7 +577,16 @@ impl<T: EventListener> Handler for Vt<T> {
         let x = self.column();
         match mode {
             ClearMode::Below => self.split_wide_at(x),
-            ClearMode::Above => self.split_wide_at(x + 1),
+            ClearMode::Above => {
+                self.split_wide_at(x + 1);
+                // `Term` clears the rows above only from the third row on.
+                let point = self.0.grid().cursor.point;
+                if point.line == Line(1) {
+                    self.0.grid_mut().cursor.point.line = Line(0);
+                    Handler::clear_line(&mut self.0, LineClearMode::All);
+                    self.0.grid_mut().cursor.point.line = point.line;
+                }
+            }
             _ => {}
         }
         Handler::clear_screen(&mut self.0, mode);
@@ -765,6 +840,93 @@ mod tests {
     }
 
     #[test]
+    fn ed1_clears_the_rows_above_from_the_second_one_on() {
+        // alacritty clears them only from the third row on: the first row stayed.
+        for row in 1..=4 {
+            let (rows, cursor, _) = run(3, 4, &format!("aaa\r\nbbb\r\nccc\r\nddd\x1b[{row};2H\x1b[1J"));
+            let want: Vec<&str> = ["   ", "   ", "   ", "   "][..row - 1]
+                .iter()
+                .copied()
+                .chain([["  a", "  b", "  c", "  d"][row - 1]])
+                .chain(["aaa", "bbb", "ccc", "ddd"][row..].iter().copied())
+                .collect();
+            assert_eq!((rows, cursor), (want.iter().map(|r| r.to_string()).collect(), (row - 1, 1)), "row {row}");
+        }
+        // In the background color in use, as the rows alacritty clears.
+        let mut t = Terminal::new(3, 3);
+        t.feed(b"\x1b[41m\x1b[2;1H\x1b[1J");
+        let s = t.snapshot();
+        assert_eq!(s.cell(0, 2).bg, s.cell(1, 0).bg);
+        assert_ne!(s.cell(0, 2).bg, s.cell(2, 0).bg);
+    }
+
+    #[test]
+    fn leaving_origin_mode_and_decaln_move_the_cursor_home() {
+        let (_, cursor, _) = run(10, 6, "\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[?6l");
+        assert_eq!(cursor, (0, 0), "DECOM off");
+        // DECALN drops the margins too, and origin mode's home with them.
+        for origin in ["", "\x1b[?6h"] {
+            let (rows, cursor, reply) = run(4, 3, &format!("\x1b[2;3r{origin}\x1b[2;3H\x1b#8\x1b[6n\n\n\n*"));
+            assert_eq!(reply, "\x1b[1;1R", "{origin:?}");
+            assert_eq!((rows.join("/").as_str(), cursor), ("EEEE/EEEE/*   ", (2, 1)), "the whole screen scrolls");
+        }
+    }
+
+    #[test]
+    fn a_soft_reset_resets_what_xterm_does() {
+        // `tput init` sends DECSTR to undo what a crashed program left: margins,
+        // origin and insert mode, a hidden cursor… vte never handed it on.
+        let left = "text\x1b[2;3r\x1b[?6h\x1b[4h\x1b[?7l\x1b[?25l\x1b[?1h\x1b=\x1b[4 q\x1b[1;31m\x1b(0\x1b[?1000h\x1b[2;2H\x1b7";
+        for reset in ["\x1b[!p", "\x1b[?2026h\x1b[!p\x1b[?2026l"] {
+            for cut in 0..=reset.len() {
+                let mut t = Terminal::new(6, 4);
+                t.feed(left.as_bytes());
+                assert!(!t.snapshot().cursor_visible, "premise");
+                t.feed(&reset.as_bytes()[..cut]);
+                t.feed(&reset.as_bytes()[cut..]);
+                let ctx = format!("{reset:?} cut at {cut}");
+                let s = t.snapshot();
+                assert_eq!((s.cursor_row, s.cursor_col, s.cursor_visible), (2, 1, true), "{ctx}: shown, where it was");
+                assert_eq!(s.row_text(0), "text  ", "{ctx}: the screen stays");
+                t.feed(b"\x1b[?6$p\x1b[4$p\x1b[?7$p\x1b[?1$p\x1b[?1000$p");
+                let modes = String::from_utf8(t.drain_pty_writes()).unwrap();
+                assert_eq!(modes, "\x1b[?6;2$y\x1b[4;2$y\x1b[?7;1$y\x1b[?1;2$y\x1b[?1000;1$y", "{ctx}");
+                // The rendition and the charset are plain again, the margins are
+                // gone, and DECRC restores a cursor nobody saved.
+                t.feed(b"q\x1b[4;1H\n\x1b8+");
+                let s = t.snapshot();
+                assert_eq!((s.row_text(0), s.row_text(1)), ("+     ".into(), " q    ".into()), "{ctx}");
+                assert_eq!(s.cell(1, 1).fg, s.cell(3, 3).fg, "{ctx}");
+            }
+        }
+        // Not every `CSI !` sequence is one.
+        let (rows, _, _) = run(6, 2, "\x1b[4hab\x1b[1;1H\x1b[!qx\x1b[!5py");
+        assert_eq!(rows[0], "xyab  ", "still in insert mode");
+    }
+
+    #[test]
+    fn the_keyboard_flags_reported_are_the_ones_in_use() {
+        // alacritty answered with the top of its stack, which `CSI = … u` leaves
+        // as it was: a program that checked took the protocol for off.
+        let mut t = Terminal::new(10, 2);
+        let mut ask = |seq: &[u8]| {
+            t.feed(seq);
+            t.feed(b"\x1b[?u");
+            String::from_utf8(t.drain_pty_writes()).unwrap()
+        };
+        assert_eq!(ask(b""), "", "the protocol is off");
+        t.set_kitty_keyboard(true);
+        let mut ask = |seq: &[u8]| {
+            t.feed(seq);
+            t.feed(b"\x1b[?u");
+            String::from_utf8(t.drain_pty_writes()).unwrap()
+        };
+        for (seq, flags) in [("", 0), ("\x1b[=5;1u", 5), ("\x1b[>31u", 31), ("\x1b[<u", 0), ("\x1b[>1u\x1b[=2;2u", 3), ("\x1bc", 0)] {
+            assert_eq!(ask(seq.as_bytes()), format!("\x1b[?{flags}u"), "{seq:?}");
+        }
+    }
+
+    #[test]
     fn everything_else_is_forwarded_unchanged() {
         // Every Handler call the corrections leave alone must reach `Term`
         // exactly as before: the same sequences through a bare `Term` and
@@ -787,7 +949,7 @@ mod tests {
             "\x1b#8\x1b[2J\x1b[H",
             "\x1b[14t\x1b[18t\x1b[5n\x1b[6n\x1b[>c\x1b[?1$p\x1b[?2026$p\x1b]10;?\x07\x1b]4;5;?\x07",
             "\x1b]8;id=1;http://x.test\x07link\x1b]8;;\x07\x1b]22;pointer\x07",
-            "\x1b[?u\x1b[>1u\x1b[>5u\x1b[<u\x1b[=3;2u\x1b[?u\x1b[<9u",
+            "\x1b[>1u\x1b[>5u\x1b[<u\x1b[=3;2u\x1b[<9u",
             "\x1b[>4;1m\x1b[?4m\x1b[>4;0m\x1b[1;1 k",
             "\x1b[?1h\x1b[?7l\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?1l\x1b[?7h\x1b[?25h",
             "\x1b[?12h\x1b[?12l\x1b[?1042h\x1b[?1007l",
