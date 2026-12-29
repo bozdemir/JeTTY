@@ -70,6 +70,14 @@ const HYPERLINK_URI_MAX: usize = 8 * 1024;
 /// (`CSI ? 6 c`), which tells sixel-probing programs there are no images.
 pub(crate) const DA1_REPLY: &[u8] = b"\x1b[?62;4;22c";
 
+/// Cells that filling the screen for a few bytes may write — a repeat longer
+/// than a line (`CSI Ps b`), DECALN (`ESC # 8`) — per byte of output, and the
+/// most that is banked ([`VtState::fill`]): about 2 ms of work, several full
+/// screens. A stream of nothing but fills then parses about as fast as one of
+/// other escapes.
+const FILL_PER_BYTE: u32 = 16;
+const FILL_MAX: u32 = 256 * 1024;
+
 /// What the corrections remember between calls (owned by `Terminal`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VtState {
@@ -85,11 +93,29 @@ pub(crate) struct VtState {
     pub(crate) mouse_x10: bool,
     /// DECSET 1015: urxvt decimal mouse encoding.
     pub(crate) mouse_urxvt: bool,
+    /// The fill bank: cells the output may still write by filling the screen
+    /// ([`FILL_PER_BYTE`], [`FILL_MAX`]). It is what bounds a synchronized
+    /// update too, whose 2 MiB vte replays in one piece. A reset keeps it.
+    fill: u32,
 }
 
 impl VtState {
     pub(crate) fn new(rows: usize) -> VtState {
-        VtState { region: (0, rows as i32), reverse: false, mouse_x10: false, mouse_urxvt: false }
+        VtState { region: (0, rows as i32), reverse: false, mouse_x10: false, mouse_urxvt: false, fill: FILL_MAX }
+    }
+
+    /// `bytes` of output arrived.
+    #[inline]
+    pub(crate) fn earn_fill(&mut self, bytes: usize) {
+        let earned = (bytes.min(FILL_MAX as usize) as u32) * FILL_PER_BYTE;
+        self.fill = (self.fill + earned).min(FILL_MAX);
+    }
+
+    /// Take `cells` from the fill bank, or what is left in it: the cells paid.
+    pub(crate) fn pay_fill(&mut self, cells: usize) -> usize {
+        let paid = cells.min(self.fill as usize);
+        self.fill -= paid as u32;
+        paid
     }
 }
 
@@ -261,7 +287,6 @@ impl<T: EventListener> Handler for Vt<T> {
         fn reset_color(&mut self, index: usize);
         fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]);
         fn clipboard_load(&mut self, clipboard: u8, terminator: &str);
-        fn decaln(&mut self);
         fn push_title(&mut self);
         fn pop_title(&mut self);
         fn text_area_size_pixels(&mut self);
@@ -304,6 +329,19 @@ impl<T: EventListener> Handler for Vt<T> {
             l
         });
         Handler::set_hyperlink(&mut self.0, link);
+    }
+
+    fn decaln(&mut self) {
+        // A test pattern: a flood of them (three bytes for a whole screen) is
+        // paid for from the fill bank, and dropped when it cannot be.
+        let cells = (self.0.columns() * self.0.screen_lines()).min(FILL_MAX as usize);
+        let mut st = state();
+        if (st.fill as usize) < cells {
+            return;
+        }
+        st.pay_fill(cells);
+        set_state(st);
+        Handler::decaln(&mut self.0);
     }
 
     fn reverse_index(&mut self) {
@@ -359,7 +397,7 @@ impl<T: EventListener> Handler for Vt<T> {
 
     fn reset_state(&mut self) {
         Handler::reset_state(&mut self.0);
-        set_state(VtState::new(self.0.screen_lines()));
+        set_state(VtState { fill: state().fill, ..VtState::new(self.0.screen_lines()) });
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {

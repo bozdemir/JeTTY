@@ -353,6 +353,20 @@ fn peek_isolated_csi(rest: &[u8]) -> CsiPeek {
     }
 }
 
+/// Longest repeat (`CSI Ps b`) that is always run as it came, whatever the
+/// window's width: a number of two digits.
+const REPEAT_SHORT: usize = 99;
+
+/// Whether the CSI whose bytes after `ESC [` are `rest` may open with a number
+/// past [`REPEAT_SHORT`] — a control vte steps over may hide a digit, and so may
+/// the end of this feed: the only CSIs that can be a long repeat. An SGR or a
+/// cursor motion costs one or two byte compares.
+#[inline]
+fn long_number(rest: &[u8]) -> bool {
+    matches!(rest, [b'0'..=b'9', ..])
+        && rest[1..rest.len().min(3)].iter().all(|&b| b.is_ascii_digit() || csi_transparent(b))
+}
+
 /// Maximum decoded OSC 52 clipboard-copy payload (bytes) that we COMMIT to the
 /// system clipboard. This is NOT a memory guard: alacritty/vte base64-decode and
 /// UTF-8-validate the whole payload into a `String` BEFORE `Event::ClipboardStore`
@@ -813,12 +827,17 @@ enum Scan {
     Ground,
     /// Saw ESC; a following `]` (0x5d) opens an OSC, `P` (0x50) opens a DCS.
     Esc,
-    /// Saw `ESC [` at the end of a feed: collecting up to [`CSI_PARAMS_MAX`]
-    /// parameter bytes (`0-9`, `?`) to recognize the few CSIs that rewrite
-    /// history ([`IsolatedSeq`]). Any other byte bails to Ground at once (an SGR
-    /// costs one extra step); vte parses every CSI itself regardless — this only
-    /// decides where `feed` splits its slices.
+    /// Saw `ESC [` at the end of a feed, or before a long number
+    /// ([`long_number`]): collecting up to [`CSI_PARAMS_MAX`] parameter bytes
+    /// (`0-9`, `?`) to recognize the few CSIs that rewrite history
+    /// ([`IsolatedSeq`]) and a long repeat ([`Scan::Repeat`]). Any other byte
+    /// bails to Ground at once (an SGR costs one extra step); vte parses every
+    /// CSI itself regardless — this only decides where `feed` splits its slices.
     Csi { params: [u8; CSI_PARAMS_MAX], len: u8 },
+    /// Inside a CSI whose first parameter is a long number: a repeat
+    /// (`CSI Ps b`) if its final byte says so ([`Terminal::repeat_csi`]). `n` is
+    /// that parameter, saturating like vte's; `more` once a separator ended it.
+    Repeat { n: u16, more: bool },
     /// Inside a private-mode CSI (`ESC [ ?`), watching for DECSET/DECRST of the
     /// color-scheme reports (`2031`, which a DECRQM earlier in the same read
     /// must see unchanged) and for the color-scheme query `CSI ? 996 n`, which
@@ -2118,12 +2137,16 @@ impl Terminal {
     /// exist, ED 2/3, SU/DL, RIS and alt-screen toggles are advanced in
     /// sub-slices of their own so `abs_top` sees each one's history effect in
     /// isolation.
+    /// A repeat too long to run as it came (`repeat_csi`) is the one CSI
+    /// alacritty gets rewritten.
     /// Measured with `examples/feed_bench.rs`: within ±1.5% of the pre-scan code
     /// on every workload, including one with live prompt marks.
     pub fn feed(&mut self, bytes: &[u8]) {
-        // Output earns image work (see `image_work`): one add per feed.
+        // Output earns image work and screen fills (see `image_work` and
+        // `VtState::fill`): one add each per feed.
         let earned = (bytes.len() as u64).saturating_mul(IMAGE_WORK_PER_BYTE);
         self.image_work = self.image_work.saturating_add(earned).min(IMAGE_WORK_MAX);
+        self.vt.earn_fill(bytes.len());
         let mut i = 0;
         let mut start = 0; // first byte not yet handed to alacritty
         // Index of the ESC that opened the CSI being scanned (0 when it arrived in
@@ -2166,6 +2189,11 @@ impl Terminal {
                             self.scan = Scan::KbdCsi { marker: bytes[i + 1], n: 0, seps: 0, odd: false };
                             i += 2;
                             continue;
+                        }
+                        // A long first number: a repeat, maybe. Read to its end.
+                        0x5b if long_number(&bytes[i + 1..]) => {
+                            seq_start = i;
+                            Scan::Csi { params: [0; CSI_PARAMS_MAX], len: 0 }
                         }
                         // Only while anchors exist is it checked for the few
                         // history-rewriting sequences ([`IsolatedSeq`]), by peeking
@@ -2261,6 +2289,16 @@ impl Terminal {
                             self.scan = Scan::Decset { cur: 0, hit };
                         }
                         b'0'..=b'9' if private => self.scan = Scan::Decset { cur: u16::MAX, hit: 0 },
+                        // A long number goes on, or a separator ends it: only a
+                        // repeat is still of interest.
+                        b'0'..=b'9' => {
+                            let mut n = decset_param(&params);
+                            n = n.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                            self.scan = Scan::Repeat { n, more: false };
+                        }
+                        b';' | b':' if !params.contains(&b'?') => {
+                            self.scan = Scan::Repeat { n: decset_param(&params[..len as usize]), more: true };
+                        }
                         // A kitty keyboard push/pop/set (its marker comes first).
                         b'<' | b'=' | b'>' if len == 0 => {
                             self.scan = Scan::KbdCsi { marker: b, n: 0, seps: 0, odd: false };
@@ -2282,12 +2320,34 @@ impl Terminal {
                                 let n = decset_param(&params[1..len as usize]);
                                 start = self.private_mode_csi(bytes, start, i, b, decset_bit(n), n);
                             }
+                            if b == b'b' && !params.contains(&b'?') {
+                                start = self.repeat_csi(bytes, start, i, decset_param(&params[..len as usize]));
+                            }
                             self.scan = Scan::Ground;
                         }
                         // ESC aborts the CSI and begins a new escape (vte parity).
                         0x1b => self.scan = Scan::Esc,
                         // Anything else (`;`, intermediates, C0): not a sequence we
                         // isolate — stop tracking it.
+                        _ => self.scan = Scan::Ground,
+                    }
+                    i += 1;
+                }
+                Scan::Repeat { n, more } => {
+                    match b {
+                        b'0'..=b'9' if !more => {
+                            let n = n.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                            self.scan = Scan::Repeat { n, more };
+                        }
+                        b'0'..=b'9' => {}
+                        b';' | b':' => self.scan = Scan::Repeat { n, more: true },
+                        b'b' => {
+                            start = self.repeat_csi(bytes, start, i, n);
+                            self.scan = Scan::Ground;
+                        }
+                        0x1b => self.scan = Scan::Esc,
+                        _ if csi_transparent(b) => {}
+                        // Another CSI, CAN / SUB, or one vte ignores.
                         _ => self.scan = Scan::Ground,
                     }
                     i += 1;
@@ -2995,6 +3055,36 @@ impl Terminal {
         k
     }
 
+    /// A repeat (`CSI Ps b`: the last character `n` more times) whose final `b`
+    /// is `bytes[i]`. vte writes the characters one by one, up to 65535 of them
+    /// for eight bytes of output — 87 KB of such repeats held the UI thread, and
+    /// with it every tab and the summon key, for four seconds. Within one line —
+    /// all that terminfo's `rep` asks for — it runs as it came. A longer one
+    /// writes at most a screenful, paid for from the fill bank
+    /// ([`VtState::fill`]), and one line when the bank is empty. vte is handed the shorter
+    /// count instead of the `b` (its ESC drops the CSI vte is inside), in a sub-slice of
+    /// its own: a few bytes may scroll the whole screen away. Returns the new
+    /// `start`.
+    #[cold]
+    #[inline(never)]
+    fn repeat_csi(&mut self, bytes: &[u8], start: usize, i: usize, n: u16) -> usize {
+        let line = self.cols.max(REPEAT_SHORT);
+        if usize::from(n) <= line {
+            return start;
+        }
+        let n = self.vt.pay_fill(usize::from(n).min(self.cols * self.rows)).max(line);
+        self.advance_slice(&bytes[start..i]);
+        let seq = format!("\x1b[{n}b");
+        // Two cells a character at most, and no wide one in a line's last cell.
+        let lines = 2 * n / self.cols.saturating_sub(1).max(1) + 2;
+        if self.has_anchors() && lines <= self.piece_budget() {
+            self.advance_piece(seq.as_bytes(), Some(lines));
+        } else {
+            self.advance_slice(seq.as_bytes());
+        }
+        i + 1
+    }
+
     /// Whether the scanner splits `kind` out into a sub-slice of its own: only
     /// while anchors exist, and — for ED 2 / SU / DL, which can only move the
     /// PRIMARY scrollback — not on the alt screen, where TUIs scroll constantly
@@ -3207,9 +3297,9 @@ impl Terminal {
             self.abs_top += (h1 - h0) as i64;
             // `make_room` keeps history strictly below the cap for any sub-slice
             // within its bound, so reaching the cap means this one scrolled more
-            // than counted (a sync-update replay past the piece budget, a long
-            // `CSI Ps b` repeat, a screen taller than the scrollback) and
-            // `history_size()` pinned: the count is lost.
+            // than counted (a sync-update replay past the piece budget, a screen
+            // taller than the scrollback) and `history_size()` pinned: the count
+            // is lost.
             // Drop every anchor once (correct-or-absent); the next sub-slice is
             // exact again.
             if h1 >= self.scrollback_limit && (h1 > h0 || self.scrollback_limit == 0) {
@@ -9263,6 +9353,81 @@ mod tests {
         }
         assert_eq!(t.scroll_max(), before, "history untouched");
         assert_eq!(t.failed_prompt_rows(), vec![36], "the mark did not move");
+    }
+
+    #[test]
+    fn a_repeat_longer_than_a_line_is_cut_to_one_screen() {
+        // vte writes a repeat's characters one by one, up to 65535 for eight
+        // bytes: a small file of them froze every tab for minutes. However the
+        // count is written, and wherever a read ends inside it, one repeat fills
+        // the screen and no more.
+        let forms: [&[u8]; 8] = [
+            b"x\x1b[65535b",
+            b"x\x1b[99999999b",
+            b"x\x1b[0000065535b",
+            b"x\x1b[65535;1b",
+            b"x\x1b[65535:1;2b",
+            b"x\x1b[6\x005535b",
+            b"x\x1b[\x7f65535b",
+            b"x\x1b[65\xc3\xa7535b",
+        ];
+        for marks in [false, true] {
+            for form in forms {
+                for cut in 0..=form.len() {
+                    let mut t = Terminal::new(120, 10);
+                    if marks {
+                        t.feed(b"\x1b]133;A\x07");
+                    }
+                    t.feed(&form[..cut]);
+                    t.feed(&form[cut..]);
+                    let s = t.snapshot();
+                    let ctx = format!("{} cut at {cut}, marks {marks}", form.escape_ascii());
+                    assert!((0..9).all(|r| s.row_text(r) == "x".repeat(120)), "{ctx}: the screen is full");
+                    assert_eq!(t.scroll_max(), 1, "{ctx}: and hardly anything scrolled off it");
+                }
+            }
+        }
+        // Within a screen it writes exactly what it says — terminfo's `rep`
+        // asks for at most a line — and the text after it lands behind it.
+        for n in [1, 99, 100, 119, 120, 121, 500, 1199] {
+            let (mut rep, mut plain) = (Terminal::new(120, 10), Terminal::new(120, 10));
+            rep.feed(format!("ab\x1b[{n}bcd").as_bytes());
+            plain.feed(format!("a{}cd", "b".repeat(n + 1)).as_bytes());
+            assert_eq!(rep.viewport_rows_chars(), plain.viewport_rows_chars(), "{n}");
+            assert_eq!(rep.scroll_max(), plain.scroll_max(), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_flood_of_screen_fills_stays_cheap() {
+        // Even cut to a screen each, 1024 repeats (one read) write 4.9 million
+        // cells — and a synchronized update replays 2 MiB of them in one piece,
+        // where no clock can stop it. The bank bounds both.
+        const N: usize = 1024;
+        let bound = 256 * 1024 + N * 8 * 16 + N * 120;
+        for sync in [false, true] {
+            let mut t = Terminal::new(120, 40);
+            t.feed(b"\x1b]133;A\x07x"); // a mark: `abs_top` counts every scrolled line
+            let mut flood = b"\x1b[65535b".repeat(N);
+            if sync {
+                flood.splice(0..0, *b"\x1b[?2026h");
+                flood.extend_from_slice(b"\x1b[?2026l");
+            }
+            t.feed(&flood);
+            let cells = t.abs_top as usize * 120;
+            assert!((N * 120 / 2..bound).contains(&cells), "sync {sync}: {cells} cells, at most {bound}");
+        }
+        // DECALN fills the screen for three bytes: dropped once the bank is
+        // empty, back when the output has earned it again. RIS earns nothing.
+        let mut t = Terminal::new(120, 40);
+        t.feed(b"\x1b#8");
+        assert_eq!(t.snapshot().row_text(39), "E".repeat(120));
+        t.feed(&b"\x1b#8".repeat(200));
+        t.feed(b"\x1bc\x1b#8");
+        assert_eq!(t.snapshot().row_text(39).trim_end(), "");
+        t.feed(&b"text\r".repeat(100));
+        t.feed(b"\x1b#8");
+        assert_eq!(t.snapshot().row_text(39), "E".repeat(120));
     }
 
     #[test]

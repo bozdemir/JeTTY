@@ -290,6 +290,12 @@ background tabs share one 256 KiB budget per event-loop iteration (round-robin,
 While the active tab floods itself, both paths give them as much as it fed, so a
 paced frame still carries every flood (`drain_pass` in app.rs).
 
+Since v0.32.1 a pass is limited in time too — 8 ms for the active tab, 4 ms for
+the background tabs together, checked once per 8 KiB chunk — because bytes say
+little about cost: 88 KB of `CSI 65535 b` (repeat the last character) parsed for
+4 s in one pass. `cat` of 100 MB of text through a real PTY runs as fast as
+before (~135 MB/s), its longest pass 30–37 → 9 ms.
+
 Nested Xvfb + lavapipe (the frames are CPU-rendered), a quiet machine (load
 average 0.6–4), `main` of 2026-10-10 vs this change, A/B runs alternating:
 

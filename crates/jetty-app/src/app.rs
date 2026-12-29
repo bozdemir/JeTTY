@@ -1,7 +1,7 @@
 use std::io::Write;
 use crate::overlays::{HintDrawData, HintState, Layer, Overlays, PaletteDrawData, Surface, ThemePreview};
 use std::sync::Arc;
-use jetty_core::{PtySession, Terminal};
+use jetty_core::{Drained, PtySession, Terminal};
 use jetty_render::{GpuContext, QuadLayer, TextLayer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -511,6 +511,13 @@ const FALLBACK_ROWS: usize = 24;
 /// PTY read queue (the reader blocks and the child with it), not by this.
 const PTY_DRAIN_BUDGET: usize = 2 * 1024 * 1024;
 
+/// Longest such a pass may take, however few bytes it fed: bytes say little
+/// about their cost — a few KB of repeats, screen fills or image bombs parse as
+/// slowly as megabytes of text — and keys, clicks and the summon wait for the
+/// pass. Half a 60 Hz frame; a flood of ordinary text stops here too, at 1–2
+/// MiB, and loses nothing: the next iteration goes on where this one stopped.
+const PTY_DRAIN_TIME: std::time::Duration = std::time::Duration::from_millis(8);
+
 /// Bytes the main window's BACKGROUND tabs may feed, all of them together, per
 /// event-loop iteration (`App::bg_drain_left`, refilled by `about_to_wait`)
 /// while the active tab is not flooding itself (see `drain_pass`). Each
@@ -522,41 +529,48 @@ const PTY_DRAIN_BUDGET: usize = 2 * 1024 * 1024;
 /// that paints nothing turns around in ~20 µs and drains the next quarter.
 const BG_DRAIN_BUDGET: usize = 256 * 1024;
 
+/// Longest the background tabs may take of one drain pass, all of them
+/// together (`PTY_DRAIN_TIME`'s twin for `BG_DRAIN_BUDGET`, twice what a
+/// quarter MiB of text needs) — or as long as the active tab's flood just took.
+const BG_DRAIN_TIME: std::time::Duration = std::time::Duration::from_millis(4);
+
 /// One main-window drain pass, scheduled (`App::drain_pty`). `drain(i, budget)`
 /// feeds tab `i` at most about `budget` bytes (whole chunks: it may overshoot
-/// by one) and returns how many it fed; every tab is visited exactly once, so
-/// each one's exit, bell and title are still checked when it gets no bytes.
+/// by one), for at most its share of time, and returns what it fed; every tab
+/// is visited exactly once, so each one's exit, bell and title are still
+/// checked when it gets no bytes.
 /// The ACTIVE tab goes first, with the full `PTY_DRAIN_BUDGET` — what the user
 /// is looking at and typing into never waits behind a background flood. The
 /// background tabs then share what is left of `bg_left` this iteration, in
-/// round-robin order from `next`: the tab that uses up the budget makes the
-/// next pass start after it, so several floods take turns. While the active
+/// round-robin order from `next`: the tab that uses up the budget — or the time
+/// they have (`Drained::cut`), which ends their share too — makes the next pass
+/// start after it, so several floods take turns. While the active
 /// tab floods itself, they share as much as it just fed instead: a key typed
 /// there waits behind its own flood anyway, and each paced frame still
 /// carries a fair share of every flood (fewer bytes per frame would cost
-/// throughput). Returns the bytes the active tab fed.
+/// throughput). Returns what the active tab fed.
 fn drain_pass(
     tabs: usize,
     active: usize,
     next: &mut usize,
     bg_left: &mut usize,
-    mut drain: impl FnMut(usize, usize) -> usize,
-) -> usize {
+    mut drain: impl FnMut(usize, usize) -> Drained,
+) -> Drained {
     if active >= tabs {
-        return 0;
+        return Drained::default();
     }
     let active_fed = drain(active, PTY_DRAIN_BUDGET);
-    if active_fed as u64 >= FLOOD_PACE_BYTES {
-        *bg_left = (*bg_left).max(active_fed);
+    if is_flood(active_fed) {
+        *bg_left = (*bg_left).max(active_fed.bytes);
     }
     let start = *next % tabs;
     for i in (start..tabs).chain(0..start).filter(|&i| i != active) {
         let budget = (*bg_left).min(PTY_DRAIN_BUDGET);
         let fed = drain(i, budget);
-        if budget > 0 && fed >= budget {
+        if budget > 0 && (fed.bytes >= budget || fed.cut) {
             *next = i + 1;
         }
-        *bg_left = bg_left.saturating_sub(fed);
+        *bg_left = if fed.cut { 0 } else { bg_left.saturating_sub(fed.bytes) };
     }
     active_fed
 }
@@ -2043,8 +2057,8 @@ pub struct App {
     trail: jetty_render::TrailModel,
     trail_layer: Option<jetty_render::CursorTrailLayer>,
     trail_wake: Option<std::time::Instant>,
-    /// When the main window's ACTIVE tab last drained a flood (≥
-    /// `FLOOD_PACE_BYTES` in one Wake): a cursor jump right after is output, not
+    /// When the main window's ACTIVE tab last drained a flood (`is_flood`, in
+    /// one Wake): a cursor jump right after is output, not
     /// the user — no trail for it. A background tab's flood never stamps it.
     flood_at: Option<std::time::Instant>,
     /// The visual bell playing in the main window (start, kind) — a bounded
@@ -9488,9 +9502,9 @@ impl App {
     /// the next iteration's Wake (`rearm_pty_wakes`) — except, on both paths,
     /// their fair share behind a flooding active tab.
     ///
-    /// Returns `(active_had_data, active_bytes, chrome_changed, exited)` where
+    /// Returns `(active_had_data, active_flood, chrome_changed, exited)` where
     /// `active_had_data` is true if the ACTIVE tab consumed bytes (so the caller
-    /// redraws), `active_bytes` is how many it fed (flood pacing: a background
+    /// redraws), `active_flood` that they were a flood (`is_flood`: a background
     /// flood is no reason to defer the active tab's echo), `chrome_changed` is
     /// true if the tab bar needs a repaint — an
     /// INACTIVE tab's activity indicator transitioned, or ANY tab's title was
@@ -9499,7 +9513,7 @@ impl App {
     /// tab bar / OS title — F1/F14) — and `exited` is the list of tab indices
     /// whose child exited this tick (caller closes them after, to avoid
     /// mutating `tabs` while iterating).
-    fn drain_pty(&mut self, background: bool) -> (bool, u64, bool, Vec<usize>) {
+    fn drain_pty(&mut self, background: bool) -> (bool, bool, bool, Vec<usize>) {
         let mut active_had_data = false;
         let mut chrome_changed = false;
         let mut exited: Vec<usize> = Vec::new();
@@ -9518,10 +9532,18 @@ impl App {
         let mut active_bell = false;
         let (active, n) = (self.active, self.tabs.len());
         let tabs = &mut self.tabs;
-        let mut drain_tab = |i: usize, budget: usize| -> usize {
+        // The pass's clock: the active tab, visited first, has its own time;
+        // the background tabs then share theirs.
+        let started = std::time::Instant::now();
+        let mut until = started + PTY_DRAIN_TIME;
+        let mut drain_tab = |i: usize, budget: usize| -> Drained {
             let tab = &mut tabs[i];
-            let read_before = vt_read;
-            let (had, title_changed, notice) = Self::drain_one_tab(tab, budget, &mut vt_read, title_mode);
+            let (had, title_changed, notice, fed) = Self::drain_one_tab(tab, budget, until, title_mode);
+            if i == active {
+                let now = std::time::Instant::now();
+                until = now + (now - started).max(BG_DRAIN_TIME);
+            }
+            vt_read += fed.bytes as u64;
             chrome_changed |= title_changed;
             if let Some(n) = notice {
                 runsel_notices.push(n);
@@ -9537,7 +9559,7 @@ impl App {
             let suppress_output = tab.meta.redrawing(std::time::Instant::now);
             // Notify on Activity / Silence: output reaches the tab's watch —
             // one test when none is armed.
-            if tab.meta.watch.armed() && vt_read > read_before && !suppress_output {
+            if tab.meta.watch.armed() && fed.bytes > 0 && !suppress_output {
                 tab.meta.watch.saw_output(std::time::Instant::now());
             }
             if i != active {
@@ -9560,13 +9582,13 @@ impl App {
                     exited.push(i);
                 }
             }
-            (vt_read - read_before) as usize
+            fed
         };
         // The paint path has no budget of its own for the background: it feeds
         // them only behind a flooding active tab (`drain_pass`'s fair share).
         let mut paint_share = 0;
         let bg_left = if background { &mut self.bg_drain_left } else { &mut paint_share };
-        let active_bytes = drain_pass(n, active, &mut self.bg_drain_next, bg_left, &mut drain_tab);
+        let active_fed = drain_pass(n, active, &mut self.bg_drain_next, bg_left, &mut drain_tab);
         self.vt_bytes += vt_read;
         if active_bell && self.fx.glitch_on_bell && !self.motion_reduced() {
             self.trigger_main_glitch();
@@ -9578,7 +9600,7 @@ impl App {
         if active_bell {
             self.ring_main_bell();
         }
-        (active_had_data, active_bytes as u64, chrome_changed, exited)
+        (active_had_data, is_flood(active_fed), chrome_changed, exited)
     }
 
     /// The main window's active tab rang the bell: play the visual bell
@@ -9746,23 +9768,23 @@ impl App {
         tab.terminal.reset_after_exit();
     }
 
-    /// What a detached window owes its tab's drain (`had` output, `read`
-    /// bytes), on BOTH paths that drain it — the `Wake` loop and the window's
+    /// What a detached window owes its tab's drain (`had` output, what it
+    /// `fed`), on BOTH paths that drain it — the `Wake` loop and the window's
     /// own render: its open search goes stale, a flood paces its paints
     /// (`flood_at`), an OSC title reaches the OS window, and the bell is taken
     /// (a reattach never shows a phantom Bell dot; detached windows draw no
     /// indicator — the tab IS their visible tab). Returns `(flood, rang)`; the
     /// caller rings it (`ring_detached_bell`). A bell the render path consumed
     /// used to wait for the next output anywhere.
-    fn after_detached_drain(dw: &mut crate::detached::DetachedWindow, had: bool, read: u64) -> (bool, bool) {
+    fn after_detached_drain(dw: &mut crate::detached::DetachedWindow, had: bool, fed: Drained) -> (bool, bool) {
         if had {
             dw.ov.note_output();
         }
         // Notify on Activity / Silence (the main drain's hook).
-        if read > 0 && dw.tab.meta.watch.armed() && !dw.tab.meta.redrawing(std::time::Instant::now) {
+        if fed.bytes > 0 && dw.tab.meta.watch.armed() && !dw.tab.meta.redrawing(std::time::Instant::now) {
             dw.tab.meta.watch.saw_output(std::time::Instant::now());
         }
-        let flood = read >= FLOOD_PACE_BYTES;
+        let flood = is_flood(fed);
         if flood {
             dw.flood_at = Some(std::time::Instant::now());
         }
@@ -9772,14 +9794,15 @@ impl App {
 
     /// Drain one tab's PTY output into its terminal, and flush any query
     /// replies (DSR/DA, etc.) the terminal produced back to the PTY. Returns
-    /// `(had, title_changed, notice)`: whether the tab fed any bytes or sent any
-    /// reply (i.e. "had data"), and whether an OSC 0/2 changed the tab title.
+    /// `(had, title_changed, notice, fed)`: whether the tab fed any bytes or sent
+    /// any reply (i.e. "had data"), and whether an OSC 0/2 changed the tab title.
     /// The title is reported SEPARATELY because folding it into `had` only
     /// guaranteed a redraw for the ACTIVE tab — an inactive tab whose
     /// activity dot was already lit produced no transition, so its new title
     /// never repainted the tab bar or the OS/taskbar title (F1/F14).
-    /// `vt_read` accumulates bytes read, for the perf-HUD VT throughput
-    /// counter (every caller folds it into `App::vt_bytes`).
+    /// `fed` is what it took off the queue: every caller folds its bytes into
+    /// `App::vt_bytes` (the perf HUD's VT throughput), and it paces the paint
+    /// (`is_flood`).
     ///
     /// Shared by `drain_pty` (per `self.tabs` entry) and both of a detached
     /// window's drain paths (the `AppEvent::Wake` loop and its render, each
@@ -9791,17 +9814,17 @@ impl App {
     fn drain_one_tab(
         tab: &mut Tab,
         budget: usize,
-        vt_read: &mut u64,
+        until: std::time::Instant,
         title_mode: crate::tabmeta::TabTitleMode,
-    ) -> (bool, bool, Option<crate::runsel::Notice>) {
+    ) -> (bool, bool, Option<crate::runsel::Notice>, Drained) {
         // Feed at most `budget` bytes this pass (`PTY_DRAIN_BUDGET` for a tab on
-        // screen; a background tab's share of `BG_DRAIN_BUDGET`, possibly 0) so a
-        // flood can't starve the event loop. Whatever remains is scheduled
-        // for the next loop iteration by `rearm_pty_wakes` in `about_to_wait`.
+        // screen; a background tab's share of `BG_DRAIN_BUDGET`, possibly 0), and
+        // not past `until`, so a flood can't starve the event loop. Whatever
+        // remains is scheduled for the next loop iteration by `rearm_pty_wakes`
+        // in `about_to_wait`.
         let terminal = &mut tab.terminal;
-        let fed = tab.pty.drain_output(budget, |chunk| terminal.feed(chunk));
-        *vt_read += fed as u64;
-        let mut had = fed > 0;
+        let fed = tab.pty.drain_output(budget, until, |chunk| terminal.feed(chunk));
+        let mut had = fed.bytes > 0;
         // Flush any query replies (DSR/DA, etc.) this tab produced back to its
         // own PTY so the shell's startup probes succeed (capped: a reply flood
         // from a program that does not read can't grow the queue).
@@ -9877,7 +9900,7 @@ impl App {
             had |= wrote;
             notice = n;
         }
-        (had, title_changed, notice)
+        (had, title_changed, notice, fed)
     }
 
     /// Re-resolve `tab`'s display title from its inputs (see `resolve_title`);
@@ -13641,10 +13664,10 @@ impl App {
             // This frame shows the latest keystroke's effect: its fallback paint
             // is no longer owed (mirrors the main window's RedrawRequested).
             dw.key_paint_due = None;
-            let mut vt_read: u64 = 0;
-            let (had, _, notice) = Self::drain_one_tab(&mut dw.tab, PTY_DRAIN_BUDGET, &mut vt_read, title_mode);
-            let (_, rang) = Self::after_detached_drain(dw, had, vt_read);
-            self.vt_bytes += vt_read;
+            let until = std::time::Instant::now() + PTY_DRAIN_TIME;
+            let (had, _, notice, fed) = Self::drain_one_tab(&mut dw.tab, PTY_DRAIN_BUDGET, until, title_mode);
+            let (_, rang) = Self::after_detached_drain(dw, had, fed);
+            self.vt_bytes += fed.bytes as u64;
             (notice, rang)
         };
         if let Some(n) = notice {
@@ -15868,10 +15891,9 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, ev: AppEvent) {
         match ev {
             AppEvent::Wake => {
-                let (had_data, active_bytes, chrome_changed, exited) = self.drain_pty(true);
                 // A flood is the ACTIVE tab's: a background tab's flood must not
                 // pace the active tab's echo nor hold back its cursor trail.
-                let main_flood = active_bytes >= FLOOD_PACE_BYTES;
+                let (had_data, main_flood, chrome_changed, exited) = self.drain_pty(true);
                 if main_flood {
                     self.flood_at = Some(std::time::Instant::now());
                 }
@@ -15951,13 +15973,14 @@ impl ApplicationHandler<AppEvent> for App {
                 let mut detached_bells: Vec<usize> = Vec::new();
                 let title_mode = self.tab_title_mode;
                 for (i, dw) in self.detached.iter_mut().enumerate() {
-                    let read_before = vt_read;
-                    let (had, title_changed, notice) =
-                        Self::drain_one_tab(&mut dw.tab, PTY_DRAIN_BUDGET, &mut vt_read, title_mode);
+                    let until = std::time::Instant::now() + PTY_DRAIN_TIME;
+                    let (had, title_changed, notice, fed) =
+                        Self::drain_one_tab(&mut dw.tab, PTY_DRAIN_BUDGET, until, title_mode);
+                    vt_read += fed.bytes as u64;
                     // Stale search, flood pacing, the OS title (synced even when
                     // occluded: a minimized window's taskbar entry must update)
                     // and the bell — shared with the render path's drain.
-                    let (flood, rang) = Self::after_detached_drain(dw, had, vt_read - read_before);
+                    let (flood, rang) = Self::after_detached_drain(dw, had, fed);
                     if let Some(n) = notice {
                         runsel_notices.push(n);
                     }
@@ -17764,7 +17787,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // tab in front of every frame, the echo's included.
                 // (chrome changes are picked up by this same frame's
                 // tabs_meta()/tab_activity snapshot below, so the flag is moot here.)
-                let (had, _active_bytes, _chrome_changed, exited) = self.drain_pty(false);
+                let (had, _active_flood, _chrome_changed, exited) = self.drain_pty(false);
                 // Input-latency echo signal (JETTY_PERF_LOG only): if this drain
                 // consumed active-tab output, refresh the quiescent clock and mark
                 // any armed keystroke's echo as seen. Gated on `perf.on`.
@@ -21046,7 +21069,14 @@ fn detach_logical_size(
 /// Bytes drained in one pass above which PTY output is a FLOOD (`cat bigfile`,
 /// `yes`, a build log) rather than interactive: a keystroke echoes a few bytes,
 /// a prompt redraw a few hundred, a screenful of `ls` a few KiB.
-const FLOOD_PACE_BYTES: u64 = 64 * 1024;
+const FLOOD_PACE_BYTES: usize = 64 * 1024;
+
+/// Whether a drain pass fed a flood ([`FLOOD_PACE_BYTES`]) — or was cut by its
+/// clock: output that slow to parse is one whatever its size, and a paint after
+/// every slice of it would halve what is left for draining it.
+fn is_flood(fed: Drained) -> bool {
+    fed.bytes >= FLOOD_PACE_BYTES || fed.cut
+}
 
 /// When to paint freshly drained PTY output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23711,7 +23741,7 @@ mod focus_look_tests {
 mod drain_pass_tests {
     //! The main window's drain scheduling (`drain_pass`): the active tab first
     //! and in full, the background tabs sharing one budget per iteration.
-    use super::{drain_pass, BG_DRAIN_BUDGET, FLOOD_PACE_BYTES, PTY_DRAIN_BUDGET};
+    use super::{drain_pass, is_flood, Drained, BG_DRAIN_BUDGET, PTY_DRAIN_BUDGET};
 
     /// A queue that never runs dry (a `yes` / `cat` flood).
     const FLOOD: usize = usize::MAX / 2;
@@ -23721,18 +23751,32 @@ mod drain_pass_tests {
     /// until the budget is met (`PtySession::drain_output`'s shape). Returns
     /// the active tab's bytes, what each tab fed, and the visit order.
     fn pass(queues: &mut [usize], active: usize, next: &mut usize, left: &mut usize) -> (usize, Vec<usize>, Vec<usize>) {
+        let (active_fed, fed, order) = timed_pass(queues, active, next, left, usize::MAX);
+        (active_fed.bytes, fed, order)
+    }
+
+    /// `pass` over output so slow to parse that a tab's time ends after
+    /// `chunks` of them.
+    fn timed_pass(
+        queues: &mut [usize],
+        active: usize,
+        next: &mut usize,
+        left: &mut usize,
+        chunks: usize,
+    ) -> (Drained, Vec<usize>, Vec<usize>) {
         let mut fed = vec![0; queues.len()];
         let mut order = Vec::new();
         let active_fed = drain_pass(queues.len(), active, next, left, |i, budget| {
             order.push(i);
-            let mut f = 0;
-            while f < budget && queues[i] > 0 {
+            let mut d = Drained::default();
+            while d.bytes < budget && queues[i] > 0 && !d.cut {
                 let c = CHUNK.min(queues[i]);
                 queues[i] -= c;
-                f += c;
+                d.bytes += c;
+                d.cut = d.bytes >= chunks.saturating_mul(CHUNK) && queues[i] > 0;
             }
-            fed[i] += f;
-            f
+            fed[i] += d.bytes;
+            d
         });
         (active_fed, fed, order)
     }
@@ -23795,7 +23839,7 @@ mod drain_pass_tests {
         let (mut next, mut left) = (0, BG_DRAIN_BUDGET);
         let (active_fed, fed, _) = pass(&mut q, 0, &mut next, &mut left);
         assert_eq!(active_fed, 3);
-        assert!((active_fed as u64) < FLOOD_PACE_BYTES);
+        assert!(!is_flood(Drained { bytes: active_fed, cut: false }));
         assert!(fed[1] >= BG_DRAIN_BUDGET, "the background flood still drained");
     }
 
@@ -23843,10 +23887,35 @@ mod drain_pass_tests {
     }
 
     #[test]
+    fn output_slow_to_parse_is_a_flood_and_hands_the_turn_on() {
+        // Two chunks used up the active tab's time: a flood though it is 16 KiB,
+        // so its paints are paced and the drain gets the time between them.
+        let mut q = vec![FLOOD, 0];
+        let (mut next, mut left) = (0, BG_DRAIN_BUDGET);
+        let (active_fed, _, _) = timed_pass(&mut q, 0, &mut next, &mut left, 2);
+        assert_eq!(active_fed, Drained { bytes: 2 * CHUNK, cut: true });
+        assert!(is_flood(active_fed));
+        // Background tabs: the one the clock stopped ends their share of this
+        // iteration (a second Wake finds none) and the next one starts the next.
+        let mut q = vec![0, FLOOD, FLOOD, FLOOD];
+        let mut next = 0;
+        let mut total = [0usize; 4];
+        for _ in 0..6 {
+            let mut left = BG_DRAIN_BUDGET;
+            let (_, fed, order) = timed_pass(&mut q, 0, &mut next, &mut left, 2);
+            assert_eq!((left, order.len()), (0, 4), "every tab is still visited once");
+            for (t, f) in total.iter_mut().zip(fed) {
+                *t += f;
+            }
+        }
+        assert_eq!(total, [0, 4 * CHUNK, 4 * CHUNK, 4 * CHUNK], "they take turns");
+    }
+
+    #[test]
     fn no_tabs_or_a_stale_active_index_drains_nothing() {
         let (mut next, mut left) = (0, BG_DRAIN_BUDGET);
-        assert_eq!(drain_pass(0, 0, &mut next, &mut left, |_, _| unreachable!()), 0);
-        assert_eq!(drain_pass(2, 2, &mut next, &mut left, |_, _| unreachable!()), 0);
+        assert_eq!(drain_pass(0, 0, &mut next, &mut left, |_, _| unreachable!()), Drained::default());
+        assert_eq!(drain_pass(2, 2, &mut next, &mut left, |_, _| unreachable!()), Drained::default());
     }
 }
 

@@ -163,6 +163,17 @@ struct ReadShared {
     wake_pending: AtomicBool,
 }
 
+/// What one drain pass took off a session's output queue
+/// ([`PtySession::drain_output`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drained {
+    /// Bytes delivered.
+    pub bytes: usize,
+    /// The pass ran out of time with output still queued: what it fed was slow
+    /// to parse, however few bytes that were.
+    pub cut: bool,
+}
+
 /// The UI's end of a session's output queue (every receive path keeps
 /// `ReadShared::queued` exact). Separate from `PtySession` so the queue/wake
 /// protocol is unit-testable without a shell.
@@ -176,18 +187,19 @@ impl OutputQueue {
         OutputQueue { rx, read }
     }
 
-    fn drain(&self, budget: usize, mut f: impl FnMut(&[u8])) -> usize {
-        let mut fed = 0usize;
-        while fed < budget {
-            match self.rx.try_recv() {
-                Ok(chunk) => {
-                    fed += self.took(&chunk);
-                    f(&chunk);
-                }
-                Err(_) => break,
+    fn drain(&self, budget: usize, until: Instant, mut f: impl FnMut(&[u8])) -> Drained {
+        let mut bytes = 0usize;
+        while bytes < budget {
+            let Ok(chunk) = self.rx.try_recv() else { break };
+            bytes += self.took(&chunk);
+            f(&chunk);
+            // The clock, once per chunk (~20 ns against the ~35 µs that 8 KiB of
+            // text take): bytes say nothing about how long they take to parse.
+            if Instant::now() >= until {
+                return Drained { bytes, cut: self.read.queued.load(Ordering::SeqCst) > 0 };
             }
         }
-        fed
+        Drained { bytes, cut: false }
     }
 
     fn try_recv(&self) -> Option<Vec<u8>> {
@@ -1633,12 +1645,14 @@ impl PtySession {
         self.user_input = true;
     }
 
-    /// Feed queued output to `f`, oldest chunk first, until the queue is empty or
-    /// at least `budget` bytes were delivered; returns the bytes delivered. The
-    /// budget keeps one flooding tab from monopolizing an event-loop pass —
-    /// whatever it leaves behind is scheduled by [`PtySession::rearm_wake`].
-    pub fn drain_output(&self, budget: usize, f: impl FnMut(&[u8])) -> usize {
-        self.output.drain(budget, f)
+    /// Feed queued output to `f`, oldest chunk first, until the queue is empty, at
+    /// least `budget` bytes were delivered or the clock reached `until` (one
+    /// chunk is always delivered while `budget` allows any). The two limits keep
+    /// one flooding tab from monopolizing an event-loop pass — a few bytes can
+    /// cost as much as a megabyte of text — and whatever they leave behind is
+    /// scheduled by [`PtySession::rearm_wake`].
+    pub fn drain_output(&self, budget: usize, until: Instant, f: impl FnMut(&[u8])) -> Drained {
+        self.output.drain(budget, until, f)
     }
 
     /// Take the next queued output chunk, if any (polling callers: tests, the
@@ -2025,6 +2039,11 @@ mod tests {
         (tx, shared, wake, wrx, q)
     }
 
+    /// A drain only its byte budget ends (never the clock): bytes delivered.
+    fn drain(q: &OutputQueue, budget: usize, f: impl FnMut(&[u8])) -> usize {
+        q.drain(budget, Instant::now() + Duration::from_secs(600), f).bytes
+    }
+
     #[test]
     fn first_chunk_wakes_and_the_rest_coalesce_until_rearm() {
         let (tx, shared, wake, wakes, q) = output_pair(64);
@@ -2032,7 +2051,7 @@ mod tests {
             assert!(push_output(&tx, &shared, &wake, vec![b'x'; 100]));
         }
         assert_eq!(wakes.try_iter().count(), 1, "10 chunks, ONE wake while it is pending");
-        assert_eq!(q.drain(usize::MAX, |_| {}), 1000);
+        assert_eq!(drain(&q, usize::MAX, |_| {}), 1000);
         assert!(!q.rearm(), "fully drained: nothing left to schedule");
         assert!(push_output(&tx, &shared, &wake, b"next".to_vec()));
         assert_eq!(wakes.try_iter().count(), 1, "after a re-arm the next chunk wakes at once");
@@ -2049,15 +2068,40 @@ mod tests {
             assert!(push_output(&tx, &shared, &wake, vec![b'y'; 1000]));
         }
         assert_eq!(wakes.try_iter().count(), 1);
-        let mut drained = q.drain(2500, |_| {});
+        let mut drained = drain(&q, 2500, |_| {});
         assert!((2500..8000).contains(&drained), "the budget stopped the drain");
         assert!(q.rearm(), "backlog after a budget hit → caller must schedule a drain");
         assert!(q.rearm(), "and keeps asking while nothing drained it");
         while q.rearm() {
-            drained += q.drain(2500, |_| {});
+            drained += drain(&q, 2500, |_| {});
         }
         assert_eq!(drained, 8000, "every byte arrives through the scheduled drains");
         assert_eq!(wakes.try_iter().count(), 0, "the reader stayed quiet: the latch was held");
+    }
+
+    #[test]
+    fn a_pass_over_slow_output_ends_on_time() {
+        // Bytes say nothing about time: 87 KB of `CSI 65535 b` took seconds to
+        // parse, all of it far inside the byte budget, and every key waited.
+        let (tx, shared, wake, _wakes, q) = output_pair(64);
+        for _ in 0..8 {
+            assert!(push_output(&tx, &shared, &wake, vec![b'z'; 100]));
+        }
+        let parse = |_: &[u8]| std::thread::sleep(Duration::from_millis(5));
+        let pass = q.drain(usize::MAX, Instant::now() + Duration::from_millis(8), parse);
+        assert!(pass.cut && (100..=200).contains(&pass.bytes), "stopped by the clock: {pass:?}");
+        assert!(q.rearm(), "the rest is scheduled like a budget hit's");
+        // A clock that ran out before the pass began (a tab behind a slow one)
+        // still delivers one chunk: every tab moves on.
+        let late = q.drain(usize::MAX, Instant::now(), |_| {});
+        assert_eq!(late, Drained { bytes: 100, cut: true });
+        assert_eq!(q.drain(0, Instant::now(), |_| {}), Drained::default(), "no budget, nothing fed");
+        // The chunk that empties the queue leaves nothing to cut.
+        drain(&q, 1, |_| {});
+        while q.rearm() {
+            let last = q.drain(1, Instant::now(), |_| {});
+            assert_eq!(last.cut, q.rearm(), "{last:?}");
+        }
     }
 
     #[test]
@@ -2099,7 +2143,7 @@ mod tests {
             match all_wakes.recv_timeout(Duration::from_secs(5)) {
                 Ok(()) => {
                     // winit-style: one drain per delivered wake, budget-limited.
-                    total += q.drain(4096, |c| {
+                    total += drain(&q, 4096, |c| {
                         chunks += 1;
                         let _ = c;
                     });
@@ -2146,7 +2190,7 @@ mod tests {
         assert_eq!(pushed.load(Ordering::SeqCst), cap, "reader must block on the full queue");
         // Exactly the queued bytes (the budget stops before chunks the freshly
         // unblocked reader adds meanwhile).
-        assert_eq!(q.drain(cap * 8, |_| {}), cap * 8);
+        assert_eq!(drain(&q, cap * 8, |_| {}), cap * 8);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while pushed.load(Ordering::SeqCst) < cap + 4 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
