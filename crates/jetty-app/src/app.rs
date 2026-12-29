@@ -1260,6 +1260,9 @@ pub struct App {
     /// window. (A detach sets nothing ahead: the deferred auto-hide covers the
     /// new window's late Focused(true).)
     switching_to_detached: bool,
+    /// The key held down in a terminal window and the layer, or shell, that
+    /// took its press (`admit_key`).
+    held_key: crate::overlays::HeldKey,
     /// When `Some`, a focus-loss auto-hide of the main window is SCHEDULED for
     /// this instant (`AUTOHIDE_GRACE_MS` after the Focused(false)). Cancelled by
     /// any JeTTY window (main/settings/detached) gaining focus in the interim —
@@ -2463,6 +2466,7 @@ impl App {
             autohidden_at: None,
             switching_to_settings: false,
             switching_to_detached: false,
+            held_key: Default::default(),
             pending_autohide_at: None,
             wayland_warned: false,
             crt_clock: std::time::Instant::now(),
@@ -5951,6 +5955,9 @@ impl App {
                     return true;
                 }
                 self.dismiss_surface_menus(s);
+                if let Some(now) = self.key_taker(s) {
+                    self.held_key.passed_on(now);
+                }
                 return false;
             }
         };
@@ -6178,6 +6185,27 @@ impl App {
         .into_iter()
         .filter_map(|(layer, open)| open.then_some(layer))
         .collect()
+    }
+
+    /// What window `s`'s keys meet first now: its top open layer, or the shell.
+    /// (The welcome splash takes no key: it is gone at the first one.)
+    fn key_taker(&self, s: Surface) -> Option<crate::overlays::KeyTaker> {
+        let window = match s {
+            Surface::Main => self.window.as_ref()?.id(),
+            Surface::Detached(p) => self.detached.get(p)?.window.id(),
+        };
+        let layer = self.open_layers(s).first().copied().filter(|l| *l != Layer::Welcome);
+        Some((window, layer))
+    }
+
+    /// Whether key press `event` in window `s` goes on to what takes the keys
+    /// there: an auto-repeat only where its press went (`HeldKey`).
+    fn admit_key(&mut self, s: Surface, event: &winit::event::KeyEvent) -> bool {
+        if input::is_modifier_key(&event.logical_key) {
+            return true;
+        }
+        let Some(now) = self.key_taker(s) else { return true };
+        self.held_key.press(event.physical_key, event.repeat, now)
     }
 
     /// Layer `owner` opens in window `s` and takes its keyboard — the one
@@ -12171,6 +12199,10 @@ impl App {
                 // held while this window takes focus) — same guard as the main
                 // window's KeyboardInput arm.
                 if is_synthetic {
+                    self.held_key.carried_over(event.physical_key);
+                    return;
+                }
+                if !self.admit_key(Surface::Detached(pos), &event) {
                     return;
                 }
                 // --- THIS window's open menu first (keyboard-modal, as in the
@@ -12431,7 +12463,8 @@ impl App {
             // X11's synthetic releases (keys still held when focus leaves) are
             // forwarded too; elsewhere `release_held_keys` sends those, so a
             // program never sees a key stuck down.
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                self.held_key.release(event.physical_key, is_synthetic);
                 let (keymap, mods, opt) = (&self.keymap, self.key_modifiers, self.macos_option_as_alt);
                 if let Some(dw) = self.detached.get_mut(pos) {
                     write_key_release(keymap, &mut dw.tab, &event, &mods, opt);
@@ -16889,6 +16922,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // Tab during an Alt+Tab switch). Those keys were never typed at
                 // this window — ignore them so no garbage reaches the PTY.
                 if is_synthetic {
+                    self.held_key.carried_over(event.physical_key);
                     return;
                 }
                 // The last tab's shell can exit mid-pump (close_exited_tabs
@@ -16897,6 +16931,9 @@ impl ApplicationHandler<AppEvent> for App {
                 // and self.tabs[self.active] would panic on an empty vec — bail
                 // (mirrors the Ime::Commit / RedrawRequested guards).
                 if self.tabs.is_empty() {
+                    return;
+                }
+                if !self.admit_key(Surface::Main, &event) {
                     return;
                 }
                 // The welcome splash is gone at the first key, whatever the key
@@ -17286,7 +17323,8 @@ impl ApplicationHandler<AppEvent> for App {
             // synthetic releases (keys still held when focus leaves) are
             // forwarded too; elsewhere `release_held_keys` sends those, so a
             // program never sees a key stuck down.
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                self.held_key.release(event.physical_key, is_synthetic);
                 let (keymap, mods, opt) = (&self.keymap, self.key_modifiers, self.macos_option_as_alt);
                 for tab in &mut self.tabs {
                     write_key_release(keymap, tab, &event, &mods, opt);

@@ -72,6 +72,73 @@ impl Layer {
     }
 }
 
+/// What takes a key pressed in a terminal window: the layer its keys meet
+/// first there, or the shell (`None`).
+pub(crate) type KeyTaker = (winit::window::WindowId, Option<Layer>);
+
+/// The key held down in JeTTY's terminal windows and what took its press. Its
+/// auto-repeats go there and nowhere else: Enter held a moment too long on a
+/// palette row ran the half-typed command behind it, or answered the "Quit
+/// JeTTY?" that row had asked. (One key is enough: a second one pressed ends
+/// the first one's repeats — a modifier doesn't, and is not noted.)
+#[derive(Debug, Default)]
+pub(crate) struct HeldKey(Option<Hold>);
+
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    key: winit::keyboard::PhysicalKey,
+    /// `None`: pressed out of JeTTY's sight.
+    taker: Option<KeyTaker>,
+    /// It was down when the window gained the focus (X11 says so): winit
+    /// doesn't flag the first repeat that follows as one.
+    carried: bool,
+}
+
+impl HeldKey {
+    /// A press or an auto-repeat (`repeat`) of `key`, with `now` taking the
+    /// keys. Returns whether it goes on there: not a repeat of a press that
+    /// went elsewhere, where a layer is on either side. Between shells — a
+    /// held Ctrl+Tab that switched windows — it goes on.
+    pub fn press(&mut self, key: winit::keyboard::PhysicalKey, repeat: bool, now: KeyTaker) -> bool {
+        let held = self.0.filter(|h| h.key == key);
+        if repeat || held.is_some_and(|h| h.carried) {
+            let from = held.and_then(|h| h.taker);
+            return from == Some(now) || (now.1.is_none() && from.is_none_or(|f| f.1.is_none()));
+        }
+        self.0 = Some(Hold { key, taker: Some(now), carried: false });
+        true
+    }
+
+    /// The press just noted was passed on to `now` (a key that isn't the
+    /// menu's closes it on its way to the shell).
+    pub fn passed_on(&mut self, now: KeyTaker) {
+        if let Some(h) = &mut self.0 {
+            h.taker = Some(now);
+        }
+    }
+
+    /// X11 synthesizes a press for each key that is down as a window gains the
+    /// focus.
+    pub fn carried_over(&mut self, key: winit::keyboard::PhysicalKey) {
+        match &mut self.0 {
+            Some(h) if h.key == key => h.carried = true,
+            Some(h) if h.carried => {}
+            _ => self.0 = Some(Hold { key, taker: None, carried: true }),
+        }
+    }
+
+    /// `key` came up — or the window lost the focus with it down (`synthetic`,
+    /// X11): then its real release may never be seen, and only the next focus
+    /// gain can tell.
+    pub fn release(&mut self, key: winit::keyboard::PhysicalKey, synthetic: bool) {
+        match &mut self.0 {
+            Some(h) if h.key == key && synthetic => h.carried = false,
+            Some(h) if h.key == key => self.0 = None,
+            _ => {}
+        }
+    }
+}
+
 /// How often an open search re-collects its matches while output streams in
 /// (stored match points go stale as the scrollback rotates).
 pub(crate) const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
@@ -744,6 +811,75 @@ mod tests {
     fn nothing_that_answers_or_swallows_the_next_command_outlives_a_hide() {
         let left: Vec<Layer> = LAYERS.iter().copied().filter(|l| l.outlives_hide()).collect();
         assert_eq!(left, [Layer::Search, Layer::Welcome]);
+    }
+
+    /// A key's auto-repeats go where its press went. Held Enter ran what was
+    /// typed behind the palette, or answered the question the palette's row
+    /// had just asked.
+    #[test]
+    fn a_held_key_stays_with_what_took_its_press() {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let (main, other) = (winit::window::WindowId::from(1u64), winit::window::WindowId::from(2u64));
+        let enter = PhysicalKey::Code(KeyCode::Enter);
+        let (shell, palette, question) =
+            ((main, None), (main, Some(Layer::Palette)), (main, Some(Layer::Confirm)));
+
+        // Enter on a palette row; the palette closed.
+        for next in [shell, question, (other, None), (other, Some(Layer::Confirm))] {
+            let mut held = HeldKey::default();
+            assert!(held.press(enter, false, palette));
+            assert!(!held.press(enter, true, next), "{next:?}");
+            assert!(!held.press(enter, true, next), "until it is released");
+            held.release(enter, false);
+            assert!(held.press(enter, false, next), "a new press is a new press");
+        }
+        // Held in the shell, or in the bar it edits: it repeats as ever…
+        for taker in [shell, (main, Some(Layer::Search))] {
+            let mut held = HeldKey::default();
+            assert!(held.press(enter, false, taker));
+            assert!(held.press(enter, true, taker) && held.press(enter, true, taker));
+        }
+        // …across a window switch too (a held Ctrl+Tab), but never into a
+        // question that came up meanwhile.
+        let mut held = HeldKey::default();
+        assert!(held.press(enter, false, shell) && held.press(enter, true, (other, None)));
+        assert!(!held.press(enter, true, question));
+        // A menu closed by a key on its way to the shell: the key is typed.
+        let mut held = HeldKey::default();
+        assert!(held.press(enter, false, (main, Some(Layer::Menu))));
+        held.passed_on(shell);
+        assert!(held.press(enter, true, shell));
+    }
+
+    /// Across a focus change X11 doesn't flag the first repeat, but says which
+    /// keys are down: a detached window's palette asking "Quit JeTTY?" in the
+    /// main one had its own held Enter for an answer.
+    #[test]
+    fn a_key_held_across_a_focus_change_is_still_held() {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let (main, other) = (winit::window::WindowId::from(1u64), winit::window::WindowId::from(2u64));
+        let enter = PhysicalKey::Code(KeyCode::Enter);
+        let question = (main, Some(Layer::Confirm));
+        let mut held = HeldKey::default();
+        assert!(held.press(enter, false, (other, Some(Layer::Palette))));
+        held.release(enter, true);
+        held.carried_over(enter);
+        assert!(!held.press(enter, false, question), "unflagged, but no new press");
+        assert!(!held.press(enter, true, question));
+        held.release(enter, false);
+        assert!(held.press(enter, false, question));
+        // Pressed in another app, still down as JeTTY gets the focus.
+        let mut held = HeldKey::default();
+        held.carried_over(enter);
+        assert!(!held.press(enter, false, question));
+        let mut held = HeldKey::default();
+        held.carried_over(enter);
+        assert!(held.press(enter, false, (main, None)), "the shell gets it as before");
+        // Released while another app had the focus: the next press is a press.
+        let mut held = HeldKey::default();
+        assert!(held.press(enter, false, (main, Some(Layer::Palette))));
+        held.release(enter, true);
+        assert!(held.press(enter, false, (main, None)));
     }
 
     /// The welcome splash is gone once anything takes the window — save a
