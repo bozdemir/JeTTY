@@ -740,6 +740,12 @@ impl GpuContext {
         self.shared.lost.load(Ordering::Acquire)
     }
 
+    /// [`Self::is_lost`]'s flag, for a layer that draws after the frame's first
+    /// submit (`TextLayer`).
+    pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.lost)
+    }
+
     /// Drop the window's surface — and with it the swapchain it holds — ahead of
     /// rebuilding a LOST context: a new surface on the same window may create
     /// its swapchain only once the old one is gone (Vulkan returns

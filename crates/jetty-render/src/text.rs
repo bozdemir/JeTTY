@@ -11,6 +11,7 @@ use jetty_core::{CellSnapshot, GridSnapshot};
 use rustc_hash::{FxHashMap, FxHasher};
 use std::borrow::Cow;
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use unicode_width::UnicodeWidthChar;
 use wgpu::MultisampleState;
@@ -1176,6 +1177,11 @@ fn load_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView
 }
 
 pub struct TextLayer {
+    /// The device's lost flag ([`crate::GpuContext::is_lost`]). A frame checks it
+    /// when it acquires, but its own first submit may be what finds the loss, and
+    /// the text after it must not be prepared: glyphon grows its vertex buffer
+    /// mapped, and wgpu panics on a mapped buffer the device never made.
+    lost: Arc<AtomicBool>,
     font_system: FontSystem,
     swash: SwashCache,
     atlas: TextAtlas,
@@ -1373,7 +1379,10 @@ impl TextLayer {
     /// shader and pipeline with every text layer on its device (built once per
     /// device: ~0.9 ms per layer on an Intel iGPU).
     pub fn for_gpu(gpu: &crate::GpuContext, font_size: f32, family: &str, font_system: FontSystem) -> Self {
-        Self::shared(&gpu.device, &gpu.queue, gpu.format, font_size, family, font_system, gpu.pipelines())
+        let mut layer =
+            Self::shared(&gpu.device, &gpu.queue, gpu.format, font_size, family, font_system, gpu.pipelines());
+        layer.lost = gpu.lost_flag();
+        layer
     }
 
     /// [`Self::new_with_family_and_fonts`] with glyphon's shader and pipeline
@@ -1432,6 +1441,7 @@ impl TextLayer {
         let cell_h = line_height;
 
         Self {
+            lost: Arc::default(),
             font_system,
             swash,
             atlas,
@@ -2035,6 +2045,9 @@ impl TextLayer {
         origin: crate::GridOrigin,
         paint: &GridPaint,
     ) -> Result<(), PrepareError> {
+        if self.lost.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (left_offset, top_offset) = (origin.left, origin.top);
         let cell_w = self.cell_w;
         let cell_h = self.cell_h;
@@ -2518,7 +2531,7 @@ impl TextLayer {
         sets: &[(&[(String, f32, f32, [u8; 3])], bool)],
         clip_y: Option<(i32, i32)>,
     ) -> Result<bool, PrepareError> {
-        if sets.iter().all(|(labels, _)| labels.is_empty()) {
+        if sets.iter().all(|(labels, _)| labels.is_empty()) || self.lost.load(Ordering::Acquire) {
             return Ok(false);
         }
 
@@ -4094,6 +4107,26 @@ mod tests {
         }))
         .expect("adapter");
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device")
+    }
+
+    /// GPU: a device lost in the middle of a frame (a driver reset found by the
+    /// grid's own submit) takes no more text. More of it than the layer ever
+    /// held panicked in wgpu, and JeTTY went down with every shell in it.
+    #[test]
+    #[ignore]
+    fn a_lost_device_takes_no_more_text() {
+        let (device, queue) = test_device();
+        // The handler `GpuContext` installs logs and goes on.
+        device.on_uncaptured_error(Arc::new(|_| {}));
+        let mut text = TextLayer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, 16.0);
+        let origin = crate::GridOrigin::new(0.0, 0.0);
+        text.prepare_grid(&device, &queue, 800, 600, &plain_grid(20, 2), origin, &GridPaint::default()).unwrap();
+        // What a driver reset does (`GpuContext::debug_lose_device`).
+        device.destroy();
+        text.lost.store(true, Ordering::Release);
+        text.prepare_grid(&device, &queue, 1600, 1200, &plain_grid(160, 50), origin, &GridPaint::default()).unwrap();
+        let labels: Vec<_> = (0..200).map(|i| (format!("a palette row {i}"), 0.0, i as f32, [255; 3])).collect();
+        assert_eq!(text.prepare_overlay_sets(&device, &queue, 800, 600, &[(&labels, true)], None), Ok(false));
     }
 
     /// GPU: a window resize (a border drag delivers one per frame, while the
