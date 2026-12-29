@@ -10,10 +10,12 @@
 //! then no directory, device, FIFO or socket). It opens only in an editor:
 //! the config's `editor`, a command template split into words once
 //! ([`split_words`]) with the file put INTO a word ([`expand`]) — never split,
-//! never read by a shell, never run — else `$VISUAL` / `$EDITOR` in a new tab
-//! with the line syntax its program knows ([`line_args`]). With none set
-//! nothing opens ([`NO_EDITOR`]): the desktop's opener would hand the file to
-//! whatever its type runs with.
+//! never read by a shell, never run — else `$VISUAL` / `$EDITOR`, with the
+//! line syntax its program knows ([`known`]) — else the first of [`FALLBACK`]
+//! on `$PATH`: a JeTTY the desktop started never saw the `$EDITOR` a shell's rc
+//! file exports, and asking that shell would run it. With none of them nothing
+//! opens ([`NO_EDITOR`]): the desktop's opener would hand the file to whatever
+//! its type runs with.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,10 @@ use std::time::Duration;
 /// never.
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_millis(400);
 
-/// What a click says when no editor is set.
+/// What opens a file when no editor is set, best first.
+const FALLBACK: [&str; 4] = ["nvim", "vim", "nano", "vi"];
+
+/// What a click says when no editor is set and none of [`FALLBACK`] is there.
 pub(crate) const NO_EDITOR: &str = "Not opened: set `editor` in the config (or $EDITOR) to open files";
 
 /// A file a clicked name named: the file found on disk (canonical — no
@@ -61,9 +66,23 @@ impl Miss {
     }
 }
 
-/// What a click's lookup found: the file, and the directory to start its
-/// editor in (the tab's, when it still is one).
-pub(crate) type Found = Result<(FileTarget, Option<PathBuf>), Miss>;
+/// What a click's lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lookup {
+    pub file: FileTarget,
+    /// The directory to start its editor in: the tab's, when it still is one.
+    pub cwd: Option<PathBuf>,
+    /// The first of [`FALLBACK`] on `$PATH`, where the click had to look for an
+    /// editor too.
+    pub editor: Option<&'static str>,
+}
+
+pub(crate) type Found = Result<Lookup, Miss>;
+
+/// The first of [`FALLBACK`] that `runs` says is there to run.
+fn first_installed(runs: impl Fn(&str) -> bool) -> Option<&'static str> {
+    FALLBACK.into_iter().find(|name| runs(name))
+}
 
 /// The local file `text` (a name as printed: `src/main.rs:3:5`) names: its
 /// location taken off ([`jetty_core::hints::split_location`]), `~/` expanded
@@ -93,20 +112,22 @@ pub(crate) fn resolve(text: &str, cwd: Option<&Path>, home: Option<&Path>) -> Re
 }
 
 /// Look the clicked name `text` up off the UI thread — from the tab's
-/// directory `cwd` (as read without a stat), with `home` — and hand what was
-/// found to `done`, on the worker: a [`resolve`] still busy after
-/// [`LOOKUP_TIMEOUT`] is [`Miss::Unreachable`]. One worker per click, nothing
-/// per frame.
+/// directory `cwd` (as read without a stat), with `home`, and for an editor
+/// too when none is set (`find_editor`) — and hand what was found to `done`,
+/// on the worker: a [`resolve`] still busy after [`LOOKUP_TIMEOUT`] is
+/// [`Miss::Unreachable`]. One worker per click, nothing per frame.
 pub(crate) fn look_up(
     text: String,
     cwd: Option<PathBuf>,
     home: Option<PathBuf>,
+    find_editor: bool,
     done: impl FnOnce(Found) + Send + 'static,
 ) {
     let started = std::thread::Builder::new().name("jetty-lookup".into()).spawn(move || {
         done(within_or_unreachable(LOOKUP_TIMEOUT, move || {
             let file = resolve(&text, cwd.as_deref(), home.as_deref())?;
-            Ok((file, cwd.filter(|d| d.is_dir())))
+            let editor = find_editor.then(|| first_installed(crate::config::check::is_executable)).flatten();
+            Ok(Lookup { file, cwd: cwd.filter(|d| d.is_dir()), editor })
         }));
     });
     if let Err(e) = started {
@@ -146,22 +167,23 @@ pub(crate) enum Launch {
 
 /// The editor to open files with: the `editor` setting's words (`""` = none
 /// set) and whether they run in a tab (`in_tab`), else `$VISUAL`'s, then
-/// `$EDITOR`'s (read through `env`), in a tab. `Err` says what is wrong with
-/// the command — or that none is set ([`NO_EDITOR`]).
+/// `$EDITOR`'s (read through `env`), in a tab — except a GUI editor by its
+/// name ([`known`]): its command returns at once, and the tab with it.
+/// `None` when none is set; `Err` says what is wrong with the command.
 pub(crate) fn editor_command(
     editor: &str,
     in_tab: bool,
     env: impl Fn(&str) -> Option<String>,
-) -> Result<(Vec<String>, bool), String> {
-    if !editor.trim().is_empty() {
-        let words = split_words(editor).map_err(|e| format!("Not opened: the editor setting {e}"))?;
-        return Ok((words, in_tab));
-    }
-    let (var, cmd) = ["VISUAL", "EDITOR"]
-        .into_iter()
-        .find_map(|k| env(k).filter(|v| !v.trim().is_empty()).map(|v| (k, v)))
-        .ok_or_else(|| NO_EDITOR.to_string())?;
-    Ok((split_words(&cmd).map_err(|e| format!("Not opened: ${var} {e}"))?, true))
+) -> Result<Option<(Vec<String>, bool)>, String> {
+    let (words, in_tab) = if !editor.trim().is_empty() {
+        (split_words(editor).map_err(|e| format!("Not opened: the editor setting {e}"))?, in_tab)
+    } else {
+        let set = |k: &'static str| env(k).filter(|v| !v.trim().is_empty()).map(|v| (k, v));
+        let Some((var, cmd)) = set("VISUAL").or_else(|| set("EDITOR")) else { return Ok(None) };
+        (split_words(&cmd).map_err(|e| format!("Not opened: ${var} {e}"))?, true)
+    };
+    let gui = words.first().is_some_and(|program| known(program).gui);
+    Ok(Some((words, in_tab && !gui)))
 }
 
 /// How `file` opens with the editor `command` ([`editor_command`]).
@@ -176,7 +198,7 @@ pub(crate) fn launch((words, in_tab): (Vec<String>, bool), file: &FileTarget) ->
 
 /// `words` of a template that says where the file goes; one that doesn't
 /// gets it at the end — after the line syntax of its program
-/// ([`line_args`]) when it doesn't place the line either (`editor = "nvim"`,
+/// ([`known`]) when it doesn't place the line either (`editor = "nvim"`,
 /// `EDITOR=hx`).
 fn with_file(mut words: Vec<String>) -> Vec<String> {
     let says = |p: &str| words.iter().any(|w| w.contains(p));
@@ -186,24 +208,36 @@ fn with_file(mut words: Vec<String>) -> Vec<String> {
     let tail = if says("{line}") || says("{col}") {
         &["{file}"][..]
     } else {
-        line_args(words.first().map_or("", String::as_str))
+        known(words.first().map_or("", String::as_str)).args
     };
     words.extend(tail.iter().map(|s| s.to_string()));
     words
 }
 
-/// How `program` (a path or a name) is told the line and column to open a
-/// file at — the common terminal editors' own syntax; just the file for any
-/// other.
-fn line_args(program: &str) -> &'static [&'static str] {
+/// What JeTTY knows of an editor by its program's name.
+struct Known {
+    /// How it is told the file, line and column to open.
+    args: &'static [&'static str],
+    /// It opens a window of its own.
+    gui: bool,
+}
+
+/// `program` (a path or a name) as an editor: the common ones' own line
+/// syntax; just the file, in the terminal, for any other.
+fn known(program: &str) -> Known {
     let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program);
-    match name {
-        "vi" | "vim" | "nvim" | "view" => &["+{line}", "{file}"],
-        "nano" => &["+{line},{col}", "{file}"],
-        "micro" | "kak" | "emacs" | "emacsclient" => &["+{line}:{col}", "{file}"],
-        "hx" | "helix" => &["{file}:{line}:{col}"],
-        _ => &["{file}"],
-    }
+    let (args, gui) = match name {
+        "vi" | "vim" | "nvim" | "view" => (&["+{line}", "{file}"][..], false),
+        "nano" => (&["+{line},{col}", "{file}"][..], false),
+        "micro" | "kak" | "emacs" | "emacsclient" => (&["+{line}:{col}", "{file}"][..], false),
+        "hx" | "helix" => (&["{file}:{line}:{col}"][..], false),
+        "code" | "code-insiders" | "codium" | "vscodium" | "cursor" | "windsurf" => {
+            (&["--goto", "{file}:{line}:{col}"][..], true)
+        }
+        "zed" | "zeditor" | "subl" => (&["{file}:{line}:{col}"][..], true),
+        _ => (&["{file}"][..], false),
+    };
+    Known { args, gui }
 }
 
 /// `words` with `{file}`, `{line}` and `{col}` put in: each word stays ONE
@@ -286,7 +320,7 @@ mod tests {
         env: impl Fn(&str) -> Option<String>,
         file: &FileTarget,
     ) -> Result<Launch, String> {
-        editor_command(editor, in_tab, env).map(|cmd| launch(cmd, file))
+        editor_command(editor, in_tab, env)?.map(|cmd| launch(cmd, file)).ok_or_else(|| NO_EDITOR.to_string())
     }
 
     /// A fresh, canonical directory under the system temp dir, holding `files`.
@@ -345,12 +379,13 @@ mod tests {
 
     #[test]
     fn a_lookup_that_hangs_is_unreachable_and_opens_nothing() {
-        let quick = within_or_unreachable(Duration::from_secs(5), || Ok((target("/f", None, None), None)));
-        assert_eq!(quick, Ok((target("/f", None, None), None)));
+        let found = || Lookup { file: target("/f", None, None), cwd: None, editor: None };
+        let quick = within_or_unreachable(Duration::from_secs(5), move || Ok(found()));
+        assert_eq!(quick, Ok(found()));
         let started = Instant::now();
         let hung = within_or_unreachable(Duration::from_millis(20), || {
             std::thread::sleep(Duration::from_millis(500));
-            Ok((target("/f", None, None), None))
+            Ok(Lookup { file: target("/f", None, None), cwd: None, editor: None })
         });
         assert_eq!(hung, Err(Miss::Unreachable));
         assert!(started.elapsed() < Duration::from_millis(400), "the caller never waits for the hung lookup");
@@ -411,8 +446,46 @@ mod tests {
             ("joe", &["{file}"]),
             ("", &["{file}"]),
         ] {
-            assert_eq!(line_args(prog), want, "{prog}");
+            assert_eq!(known(prog).args, want, "{prog}");
+            assert!(!known(prog).gui, "{prog}");
         }
+    }
+
+    /// A GUI editor by its bare name — `$VISUAL="code --wait"` — opens at the
+    /// line, and on its own: in a tab it left a blank one behind it, or one
+    /// that opened and closed at once.
+    #[test]
+    fn a_gui_editor_opens_at_the_line_and_on_its_own() {
+        let f = target("/p/m.rs", Some(3), None);
+        for (cmd, want) in [
+            ("code", &["code", "--goto", "/p/m.rs:3:1"][..]),
+            ("code --wait", &["code", "--wait", "--goto", "/p/m.rs:3:1"]),
+            ("/usr/bin/codium", &["/usr/bin/codium", "--goto", "/p/m.rs:3:1"]),
+            ("cursor", &["cursor", "--goto", "/p/m.rs:3:1"]),
+            ("windsurf", &["windsurf", "--goto", "/p/m.rs:3:1"]),
+            ("zed", &["zed", "/p/m.rs:3:1"]),
+            ("subl -n", &["subl", "-n", "/p/m.rs:3:1"]),
+            // A template of its own is kept as it is.
+            ("code -r -g {file}:{line}", &["code", "-r", "-g", "/p/m.rs:3"]),
+        ] {
+            let visual = |k: &str| (k == "VISUAL").then(|| cmd.to_string());
+            assert_eq!(plan("", true, visual, &f), Ok(Launch::Detached(os(want))), "$VISUAL={cmd}");
+            assert_eq!(plan(cmd, true, |_| None, &f), Ok(Launch::Detached(os(want))), "editor = {cmd:?}");
+        }
+    }
+
+    /// Nothing set — a JeTTY the desktop started doesn't see the `$EDITOR` of
+    /// a shell's rc file: the click opened nothing for most people.
+    #[test]
+    fn with_no_editor_set_the_first_installed_one_opens_the_file() {
+        let on_path = |have: &'static [&'static str]| first_installed(move |n| have.contains(&n));
+        assert_eq!(on_path(&["vi", "nano", "vim", "nvim"]), Some("nvim"));
+        assert_eq!(on_path(&["vi", "nano"]), Some("nano"));
+        assert_eq!(on_path(&["vi"]), Some("vi"));
+        assert_eq!(on_path(&["emacs"]), None);
+        assert_eq!(editor_command("", true, |_| None), Ok(None));
+        let vi = launch((vec!["vi".into()], true), &target("/p/m.rs", Some(3), None));
+        assert_eq!(vi, Launch::Tab(os(&["vi", "+3", "/p/m.rs"])));
     }
 
     #[test]
@@ -433,7 +506,7 @@ mod tests {
         assert_eq!(plan("micro", true, env(&[("VISUAL", "vi")]), &f), Ok(Launch::Tab(os(&["micro", "+3:1", "/p/m.rs"]))));
         // None set: nothing opens — no system opener — and the pill says how.
         assert_eq!(plan("", true, env(&[]), &f), Err(NO_EDITOR.to_string()));
-        assert_eq!(editor_command(" ", false, env(&[("EDITOR", "")])), Err(NO_EDITOR.to_string()));
+        assert_eq!(editor_command(" ", false, env(&[("EDITOR", "")])), Ok(None));
     }
 
     #[test]

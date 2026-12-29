@@ -757,15 +757,15 @@ pub(crate) fn problems_in(dir: &std::path::Path, fonts: impl FnOnce() -> (Vec<St
     out
 }
 
-/// Whether `shell` names an executable file: a path, or a name found on
+/// Whether `program` names an executable file: a path, or a name found on
 /// `$PATH`, as starting it looks it up.
-fn is_executable(shell: &str) -> bool {
+pub(crate) fn is_executable(program: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let runs = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if shell.contains('/') {
-        return runs(std::path::Path::new(shell));
+    if program.contains('/') {
+        return runs(std::path::Path::new(program));
     }
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| runs(&d.join(shell))))
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| runs(&d.join(program))))
 }
 
 /// The installed font families, `(monospace, every other)` — what the font

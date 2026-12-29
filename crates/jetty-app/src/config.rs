@@ -185,12 +185,13 @@ pub struct Config {
     /// shell, and the file name is one word whatever it holds. Without
     /// `{file}`, the file comes last, after a known editor's line syntax
     /// (`"nvim"` → `nvim +12 <file>`). Empty (default): `$VISUAL`, then
-    /// `$EDITOR`, in a new tab; with neither, the platform opener shows the
-    /// file. See `crate::editor`.
+    /// `$EDITOR`, then the first of nvim, vim, nano and vi on `$PATH`, in a
+    /// new tab; with none of them nothing opens. See `crate::editor`.
     #[serde(default)]
     pub editor: String,
     /// Whether `editor` runs in a new tab (default `true`: a terminal editor)
-    /// or on its own (`false`: a GUI editor such as VS Code).
+    /// or on its own (`false`: a GUI editor — the common ones, VS Code among
+    /// them, always do).
     #[serde(default = "default_editor_in_tab")]
     pub editor_in_tab: bool,
     /// Tab-bar position: "top" (default) or "bottom". Orthogonal to

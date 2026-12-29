@@ -52,8 +52,9 @@ pub enum AppEvent {
     /// generation and the decoded image or a short reason it failed.
     BackdropImage(u64, Result<Arc<jetty_render::backdrop_image::DecodedImage>, String>),
     /// A Ctrl+clicked (or hinted) file name was looked up off the UI thread
-    /// (`editor::look_up`) for the window it was clicked in: what was found.
-    FileFound(WindowId, crate::editor::Found),
+    /// (`editor::look_up`) for the window and tab it was clicked in: what was
+    /// found.
+    FileFound(WindowId, TabId, crate::editor::Found),
     /// The desktop's GlobalShortcuts portal bound the Wayland summon key — or
     /// not (`portal_hotkey`'s listener thread). A press of it arrives as
     /// `ActivationToken` + `ToggleVisibility`, like a forwarded `jetty --toggle`.
@@ -530,6 +531,9 @@ pub(crate) struct Tab {
     /// starting: the tab stays open, its error on screen, until the user
     /// closes it ([`App::revive_failed_start`]).
     pub(crate) held: bool,
+    /// The tab a gesture in it opened this one from — a clicked file's editor,
+    /// Run in New Tab: leaving this one goes back there ([`active_after_close`]).
+    pub(crate) opened_from: Option<TabId>,
 }
 
 /// Which surface a run-selection trigger fired from: the main window's active
@@ -1700,6 +1704,8 @@ pub struct App {
     /// summon hotkey failing at a `--background` login start, …): its countdown
     /// would run out unseen, so it waits here and is shown on the next summon.
     deferred_notice: Option<(String, u64)>,
+    /// The pill that names the editor JeTTY picked (none set) was shown.
+    editor_named: bool,
     /// True while ANY tab (main or detached) may hold a `pending_inject`.
     /// The `about_to_wait` gate: when false (the always case), run-selection
     /// adds ONE bool check per loop iteration and nothing else. Set on arm;
@@ -2598,6 +2604,7 @@ impl App {
             shift_hint_cooldown: None,
             status_pill: None,
             deferred_notice: None,
+            editor_named: false,
             runsel_active: false,
             run_selection_enabled: true,
             dragging_scrollbar: false,
@@ -4935,6 +4942,7 @@ impl App {
             pending_inject: None,
             input: input::TabInputState::default(),
             held: false,
+            opened_from: None,
         };
         Self::init_smart_title(&mut tab, self.tab_title_mode, spawn_cwd.as_deref());
         self.tabs.push(tab);
@@ -5000,7 +5008,7 @@ impl App {
             // open silently retargeting whichever tab becomes active (F2/F7).
             self.search_close(Surface::Main);
         }
-        self.tabs.remove(i);
+        let opened_from = self.tabs.remove(i).opened_from;
         if self.tabs.is_empty() {
             if self.detached.is_empty() {
                 self.out_of_tabs(event_loop);
@@ -5010,8 +5018,9 @@ impl App {
             // survives) and continue with the normal fix-ups below.
             self.reattach_tab(0, event_loop);
         }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+        if active_removed {
+            let left: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
+            self.active = active_after_close(i, opened_from, &left);
         } else if self.active > i {
             self.active -= 1;
         }
@@ -9080,9 +9089,9 @@ impl App {
     }
 
     /// Open the file name `text` — Ctrl+clicked or hinted in window `s` — in
-    /// the editor: once one is set (else a pill says how to set one), the
-    /// name is looked up off the UI thread from the tab's directory (read
-    /// without a stat), and `AppEvent::FileFound` opens what was found
+    /// the editor: the name is looked up off the UI thread from the tab's
+    /// directory (read without a stat) — an installed editor too, when none
+    /// is set — and `AppEvent::FileFound` opens what was found
     /// ([`App::file_found`]).
     fn open_file_name(&mut self, s: Surface, text: String) {
         let (window, cwd) = match s {
@@ -9092,43 +9101,59 @@ impl App {
                 None => return,
             },
         };
-        let Some(window) = window else { return };
-        if let Err(msg) = crate::editor::editor_command(&self.editor, self.editor_in_tab, env_var) {
-            self.show_pill(msg, Some(window));
-            return;
-        }
+        let (Some(window), Some(tab)) = (window, self.tab_id_of(s)) else { return };
+        let find_editor = match crate::editor::editor_command(&self.editor, self.editor_in_tab, env_var) {
+            Ok(set) => set.is_none(),
+            Err(msg) => return self.show_pill(msg, Some(window)),
+        };
         let proxy = self.proxy.clone();
         let home = crate::tabmeta::home_dir().map(std::path::Path::to_path_buf);
-        crate::editor::look_up(text, cwd, home, move |found| {
-            let _ = proxy.send_event(AppEvent::FileFound(window, found));
+        crate::editor::look_up(text, cwd, home, find_editor, move |found| {
+            let _ = proxy.send_event(AppEvent::FileFound(window, tab, found));
         });
     }
 
-    /// A clicked file name was looked up for window `id`: open the file as
-    /// `editor` / `editor_in_tab` say — in a new, active tab of the main
-    /// window started in the source tab's directory (a terminal editor; from
-    /// a detached window a pill says where it went), or on its own (a GUI
-    /// editor, started like the opener: clean environment, the click's
-    /// activation token). A miss, or a broken command, says why in a pill.
-    fn file_found(&mut self, id: WindowId, found: crate::editor::Found) {
+    /// A file name clicked in tab `from`, in window `id`, was looked up: open
+    /// the file as `editor` / `editor_in_tab` say — in a new, active tab of
+    /// the main window started in the source tab's directory (a terminal
+    /// editor; from a detached window the main one comes up with it), or on its
+    /// own (a GUI editor, started like the opener: clean environment, the
+    /// click's activation token). With no editor set, in the one the lookup
+    /// found, which a pill names the first time. A miss, or a broken command,
+    /// says why in a pill.
+    fn file_found(&mut self, id: WindowId, from: TabId, found: crate::editor::Found, event_loop: &ActiveEventLoop) {
         use crate::editor::Launch;
         let s = surface_of(self.window.as_deref(), &self.detached, id);
-        let command = crate::editor::editor_command(&self.editor, self.editor_in_tab, env_var);
-        let (file, cwd) = match found {
+        let found = match found {
             Ok(found) => found,
             Err(miss) => return self.show_pill(miss.message().to_string(), Some(id)),
         };
-        let command = match command {
-            Ok(command) => command,
+        let mut unset = None;
+        let command = match crate::editor::editor_command(&self.editor, self.editor_in_tab, env_var) {
+            Ok(Some(command)) => command,
+            Ok(None) => {
+                let Some(name) = found.editor else {
+                    return self.show_pill(crate::editor::NO_EDITOR.to_string(), Some(id));
+                };
+                unset = Some(name);
+                (vec![name.to_string()], true)
+            }
             Err(msg) => return self.show_pill(msg, Some(id)),
         };
-        match crate::editor::launch(command, &file) {
+        match crate::editor::launch(command, &found.file) {
             Launch::Tab(argv) => {
                 // A program that can't start says why itself (a pill).
-                if let Ok(idx) = self.spawn_tab_running(cwd, argv) {
+                if let Ok(idx) = self.spawn_tab_running(found.cwd, argv) {
+                    self.tabs[idx].opened_from = Some(from);
                     self.set_active_tab(idx);
                     if s != Surface::Main {
-                        self.show_pill("Opened in a new tab of the main window".to_string(), Some(id));
+                        self.reveal_main(event_loop);
+                    }
+                    if let Some(name) = unset.filter(|_| !std::mem::replace(&mut self.editor_named, true)) {
+                        self.show_notice_pill(
+                            format!("Opened in {name} — set `editor` in the config to use another"),
+                            6000,
+                        );
                     }
                 }
             }
@@ -9138,7 +9163,7 @@ impl App {
                     Surface::Detached(p) => self.detached.get(p).map(|d| &*d.window),
                 };
                 if let Some(window) = window {
-                    self.opener.launch(window, argv, cwd);
+                    self.opener.launch(window, argv, found.cwd);
                 }
             }
         }
@@ -9223,15 +9248,16 @@ impl App {
     /// the browser's "opened in a background tab"; Run & Notify pings on
     /// completion.
     fn run_selection_in_new_tab(&mut self, source: SelSource) {
+        let s = match source {
+            SelSource::Main => Surface::Main,
+            SelSource::Detached(i) => Surface::Detached(i),
+        };
         if !self.run_selection_enabled {
             // Config opt-out — said, so the chord / palette entry isn't a mystery.
-            let s = match source {
-                SelSource::Main => Surface::Main,
-                SelSource::Detached(i) => Surface::Detached(i),
-            };
             self.surface_pill(s, "Run in New Tab is off (run_selection = false)");
             return;
         }
+        let from = self.tab_id_of(s);
         // 1. Capture everything from the SOURCE tab.
         let (text, hides_text, cwd, wait_for_mark, notify_window) = match source {
             SelSource::Main => {
@@ -9292,6 +9318,7 @@ impl App {
             SelSource::Detached(_) => self.spawn_tab(cwd),
         };
         let Some(idx) = spawned else { return };
+        self.tabs[idx].opened_from = from;
         self.tabs[idx].pending_inject = Some(crate::runsel::PendingInject {
             text,
             run,
@@ -10340,6 +10367,7 @@ impl App {
             return true;
         }
         let active_removed = exited.contains(&self.active);
+        let opened_from = self.tabs.get(self.active).and_then(|t| t.opened_from);
         if active_removed {
             // The searched (active) tab's shell exited: close the bar before
             // the removals below retarget it (same invariant as close_tab).
@@ -10354,7 +10382,7 @@ impl App {
             // Adjust the active index and the index-bearing UI state the same way
             // for each removed tab (highest first) so they all stay aligned.
             if self.active == i {
-                // The active tab itself exited; clamp below.
+                // The active tab itself exited; replaced below.
             } else if self.active > i {
                 self.active -= 1;
             }
@@ -10370,8 +10398,9 @@ impl App {
             }
             self.reattach_tab_by(0, SummonBy::App, event_loop);
         }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+        if active_removed {
+            let left: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
+            self.active = active_after_close(self.active, opened_from, &left);
         }
         if self.renaming.is_none() {
             self.rename_buf.clear();
@@ -15503,6 +15532,7 @@ impl ApplicationHandler<AppEvent> for App {
             pending_inject: None,
             input: input::TabInputState::default(),
             held: false,
+            opened_from: None,
         };
         // The first shell starts in the home directory — or where the launch
         // asked for its tab.
@@ -15804,7 +15834,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.sync_backdrop_image();
                 self.mark_dirty_all();
             }
-            AppEvent::FileFound(window, found) => self.file_found(window, found),
+            AppEvent::FileFound(window, tab, found) => self.file_found(window, tab, found, event_loop),
             #[cfg(all(unix, not(target_os = "macos")))]
             AppEvent::SummonShortcut(report) => self.summon_shortcut_reported(report),
         }
@@ -19302,6 +19332,16 @@ fn trail_step(
     }
 }
 
+/// The active tab's index once the active one, at `gone`, was closed and `left`
+/// are the tabs that remain: the tab it was opened from (`opened_from`) while
+/// that is still here, else the one that took its place, else the last. (An
+/// editor opened from the first of three tabs left the user on the third.)
+fn active_after_close(gone: usize, opened_from: Option<TabId>, left: &[TabId]) -> usize {
+    opened_from
+        .and_then(|from| left.iter().position(|&id| id == from))
+        .unwrap_or_else(|| gone.min(left.len().saturating_sub(1)))
+}
+
 /// `r` while its tab is still among `live`, else `None` — the stale-reference
 /// rule for every id-holding piece of UI state.
 fn still_open(r: Option<TabId>, live: &[TabId]) -> Option<TabId> {
@@ -21052,6 +21092,21 @@ mod resize_zone_tests {
 
 #[cfg(test)]
 mod stable_tab_id_tests {
+    #[test]
+    fn leaving_a_tab_goes_back_to_the_one_it_was_opened_from() {
+        use super::{active_after_close, TabId};
+        let ids = |v: &[u64]| v.iter().map(|&n| TabId(n)).collect::<Vec<_>>();
+        // The editor (tab 4, last) opened from the first of three tabs.
+        assert_eq!(active_after_close(3, Some(TabId(1)), &ids(&[1, 2, 3])), 0);
+        // …which moved, or closed meanwhile.
+        assert_eq!(active_after_close(3, Some(TabId(1)), &ids(&[2, 1, 3])), 1);
+        assert_eq!(active_after_close(2, Some(TabId(1)), &ids(&[2, 3])), 1);
+        // Any other tab: the one now in its place, else the last.
+        assert_eq!(active_after_close(1, None, &ids(&[1, 3, 4])), 1);
+        assert_eq!(active_after_close(3, None, &ids(&[1, 2, 3])), 2);
+        assert_eq!(active_after_close(0, None, &ids(&[7])), 0);
+    }
+
     use super::{still_open, TabId};
 
     #[test]
