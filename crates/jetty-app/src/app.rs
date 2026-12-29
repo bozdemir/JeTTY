@@ -332,6 +332,72 @@ const DROPDOWN_SLIDE_SECS: f32 = 0.15;
 /// when focus genuinely leaves JeTTY.
 const AUTOHIDE_GRACE_MS: u64 = 100;
 
+/// What decides whether a focus loss schedules the auto-hide, whichever JeTTY
+/// window lost the focus: the main one, a detached one and Settings each had a
+/// copy of the rule, and the copies had drifted apart.
+#[derive(Debug, Clone, Copy)]
+struct FocusLoss {
+    /// `focus_autohide`.
+    enabled: bool,
+    /// The terminal is shown: there is something to hide.
+    shown: bool,
+    /// A summon is still arriving (its reveal, or the settle window after it):
+    /// X11 answers the map with a synthetic `Focused(false)`.
+    summoning: bool,
+    /// The compositor took the keyboard to move or resize the window, at
+    /// JeTTY's own request (`OwnDrag::takes_focus`).
+    own_drag: bool,
+    /// The desktop is asked for the summon key: the dialog that confirms it
+    /// takes the focus. Hiding closed the terminal behind it on the very first
+    /// launch — for good, when the user declined the key.
+    asking_key: bool,
+    /// The focus went to another JeTTY window.
+    to_sibling: bool,
+}
+
+/// Whether a focus loss hides the terminal, once [`AUTOHIDE_GRACE_MS`] passed
+/// without the focus coming back.
+fn focus_loss_hides(l: FocusLoss) -> bool {
+    l.enabled && l.shown && !l.summoning && !l.own_drag && !l.asking_key && !l.to_sibling
+}
+
+/// How soon after JeTTY asked for a move or resize the compositor takes the
+/// keyboard for it, if it does (Mutter: 1-2 ms). A focus loss later than this is
+/// the user's: KWin never takes it, nor tells the window that the drag is over.
+const OWN_DRAG_GRAB: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A move or resize of a window the compositor runs at JeTTY's request.
+#[derive(Debug, Clone, Copy)]
+struct OwnDrag {
+    window: WindowId,
+    since: std::time::Instant,
+}
+
+impl OwnDrag {
+    /// `win` was just handed over (`drag_window` / `drag_resize_window`). Only
+    /// where a hide closes the window (Wayland): on X11 the auto-hide's
+    /// deadline asks the server instead (`autohide_due`).
+    fn of(win: &Window) -> Option<Self> {
+        (jetty_platform::hide_kind(win) == jetty_platform::HideKind::Close)
+            .then(|| Self { window: win.id(), since: std::time::Instant::now() })
+    }
+
+    /// Whether `lost` losing the focus at `now` is this drag's doing.
+    fn takes_focus(&self, lost: Option<WindowId>, now: std::time::Instant) -> bool {
+        lost == Some(self.window) && now.saturating_duration_since(self.since) < OWN_DRAG_GRAB
+    }
+
+    /// Whether `event` of the dragged window shows that the drag is over, or
+    /// never began. (Not a motion: one sent before the compositor took the
+    /// pointer may still be on its way.)
+    fn ended_by(event: &WindowEvent) -> bool {
+        matches!(
+            event,
+            WindowEvent::Focused(true) | WindowEvent::CursorEntered { .. } | WindowEvent::MouseInput { .. }
+        )
+    }
+}
+
 /// How long a focus "loss" that is really another client's keyboard grab is
 /// re-checked every [`AUTOHIDE_GRACE_MS`]: a held key, a window drag and
 /// Alt+Tab end well within it. After that, once per
@@ -1240,6 +1306,10 @@ pub struct App {
     /// client's keyboard grab merely hides the focus (`autohide_due`); also
     /// cleared by any explicit visibility change.
     pending_autohide_at: Option<std::time::Instant>,
+    /// Wayland: the last move or resize the compositor runs at our request. It
+    /// may take the keyboard for it (Mutter does): that `Focused(false)` is no
+    /// focus change, and hiding on it closed the terminal under the pointer.
+    own_drag: Option<OwnDrag>,
     /// One-time guard for the Wayland "positioning is a no-op" diagnostic.
     wayland_warned: bool,
     /// Free-running clock for CRT animation (roll/flicker/jitter, the animated
@@ -2421,6 +2491,7 @@ impl App {
             switching_to_detached: false,
             held_key: Default::default(),
             pending_autohide_at: None,
+            own_drag: None,
             wayland_warned: false,
             crt_clock: std::time::Instant::now(),
             summon_anim: None,
@@ -10640,6 +10711,27 @@ impl App {
         jetty_platform::holds_input_focus(&wins)
     }
 
+    /// The JeTTY window `lost` lost the focus (`to_sibling`: to another one of
+    /// ours): SCHEDULE the Yakuake-style auto-hide of the main window when the
+    /// rule says so (`focus_loss_hides`). Scheduled, not done: X11 can deliver
+    /// this FocusOut BEFORE the FocusIn of the open JeTTY window the user
+    /// clicked, whose `Focused(true)` then cancels it. A genuine departure
+    /// hides `AUTOHIDE_GRACE_MS` later (imperceptible), from `about_to_wait`.
+    fn schedule_autohide(&mut self, lost: Option<WindowId>, to_sibling: bool) {
+        let now = std::time::Instant::now();
+        let settling = self.summon_settle_until.is_some_and(|d| now < d);
+        if focus_loss_hides(FocusLoss {
+            enabled: self.focus_autohide,
+            shown: self.visible,
+            summoning: self.summon_anim.is_some() || self.summon_pending || settling,
+            own_drag: self.own_drag.is_some_and(|d| d.takes_focus(lost, now)),
+            asking_key: matches!(self.summon_shortcut, SummonShortcut::Asking(_)),
+            to_sibling,
+        }) {
+            self.pending_autohide_at = Some(now + std::time::Duration::from_millis(AUTOHIDE_GRACE_MS));
+        }
+    }
+
     /// Perform the Yakuake-style focus-loss auto-hide of the main window.
     /// Called from `about_to_wait` when the `pending_autohide_at` grace period
     /// elapsed without any JeTTY window regaining focus (see the field docs).
@@ -10779,6 +10871,7 @@ impl App {
         if self.last_focused_window == Some(win.id()) {
             self.last_focused_window = None;
         }
+        self.own_drag = None;
         self.main_focused = false;
         self.main_occluded = false;
         self.ime_area = None;
@@ -12756,6 +12849,7 @@ impl App {
                         };
                         if let Some(dir) = zone.direction() {
                             let _ = dw.window.drag_resize_window(dir);
+                            self.own_drag = OwnDrag::of(&dw.window);
                             return;
                         }
                         // --- Top bar: close ✕ → reattach; empty bar → move. ---
@@ -12813,6 +12907,7 @@ impl App {
                                     // back to the compositor drag. Drop-to-reattach
                                     // is silently unavailable on this path.
                                     let _ = dw.window.drag_window();
+                                    self.own_drag = OwnDrag::of(&dw.window);
                                     Act::None
                                 }
                             }
@@ -13224,21 +13319,11 @@ impl App {
                 }
                 // F14: focus is leaving THIS detached window. If it departs to a
                 // foreign app (not another JeTTY window), the main dropdown must
-                // auto-hide too — SCHEDULE the same deferred hide the main
-                // window's Focused(false) uses. Any JeTTY window regaining focus
-                // within the grace cancels it (its Focused(true) clears
-                // pending_autohide_at). Without this, focus leaving JeTTY via a
-                // detached/Settings sibling left the terminal on top forever.
-                if self.focus_autohide
-                    && self.visible
-                    && self.summon_anim.is_none()
-                    && !self.summon_pending
-                {
-                    self.pending_autohide_at = Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_millis(AUTOHIDE_GRACE_MS),
-                    );
-                }
+                // auto-hide too — the main window's own rule. Without this, focus
+                // leaving JeTTY via a detached/Settings sibling left the terminal
+                // on top forever. (A focused sibling has recorded itself already.)
+                let lost = self.detached.get(pos).map(|d| d.window.id());
+                self.schedule_autohide(lost, self.last_focused_window.is_some());
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // Wheel over a detached window: the shared gridmouse wheel, as
@@ -14252,18 +14337,9 @@ impl App {
                 // its live-applied value: it is persisted like a release.
                 self.end_settings_drags();
                 // F14: focus leaving the Settings window to a foreign app must
-                // auto-hide the main dropdown too — schedule the deferred hide;
-                // any JeTTY window regaining focus cancels it (Focused(true)).
-                if self.focus_autohide
-                    && self.visible
-                    && self.summon_anim.is_none()
-                    && !self.summon_pending
-                {
-                    self.pending_autohide_at = Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_millis(AUTOHIDE_GRACE_MS),
-                    );
-                }
+                // auto-hide the main dropdown too (a detached window's rule).
+                let lost = self.settings_window.as_ref().map(|w| w.id());
+                self.schedule_autohide(lost, self.last_focused_window.is_some());
             }
             _ => {}
         }
@@ -15832,6 +15908,9 @@ impl ApplicationHandler<AppEvent> for App {
             self.opener.token_done(serial, token);
             return;
         }
+        if self.own_drag.is_some_and(|d| d.window == id) && OwnDrag::ended_by(&event) {
+            self.own_drag = None;
+        }
         // Route events to the settings window when they belong to it. Everything
         // else falls through to the main-terminal handling below.
         if self.settings_window.as_ref().is_some_and(|w| w.id() == id) {
@@ -16102,10 +16181,8 @@ impl ApplicationHandler<AppEvent> for App {
                 // click; one kept open while the window manager moved the focus
                 // during its grab (winit reports nothing more then) would take
                 // the first Enter typed when the user comes back.
-                // Yakuake-style auto-hide: hide when the window loses focus, but
-                // only when ENABLED, currently visible, NOT mid-summon (X11 fires
-                // a synthetic Focused(false) during set_visible/focus), and focus
-                // did NOT move to our own Settings window.
+                // Yakuake-style auto-hide (`schedule_autohide`), unless focus moved
+                // to our own Settings window.
                 let settings_id = self.settings_window.as_ref().map(|w| w.id());
                 // `switching_to_settings` covers the X11 case where the main
                 // Focused(false) arrives BEFORE the settings Focused(true), which
@@ -16121,31 +16198,7 @@ impl ApplicationHandler<AppEvent> for App {
                     self.detached.iter().map(|d| d.window.id()).collect();
                 let to_detached = self.switching_to_detached
                     || crate::detached::focus_in_detached(self.last_focused_window, &detached_ids);
-                if self.focus_autohide
-                    && self.visible
-                    && self.summon_anim.is_none()
-                    && !self.summon_pending
-                    // Don't auto-hide within the post-summon settle window: a
-                    // synthetic Focused(false) right after the window maps would
-                    // otherwise dismiss a fast (None/Bayer) summon as it appears.
-                    && self
-                        .summon_settle_until
-                        .is_none_or(|d| std::time::Instant::now() >= d)
-                    && !to_settings
-                    && !to_detached
-                {
-                    // SCHEDULE the hide instead of hiding now: X11 can deliver
-                    // this FocusOut BEFORE the FocusIn of an already-open JeTTY
-                    // sibling window (detached/Settings) the user clicked — the
-                    // switching_to_* flags only pre-arm window CREATION. Any of
-                    // our windows gaining focus within the grace period cancels
-                    // it; a genuine focus departure hides AUTOHIDE_GRACE_MS
-                    // later (imperceptible). Fired by `about_to_wait`.
-                    self.pending_autohide_at = Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_millis(AUTOHIDE_GRACE_MS),
-                    );
-                }
+                self.schedule_autohide(Some(id), to_settings || to_detached);
             }
             WindowEvent::CursorLeft { .. } => {
                 // The pointer left the window: no gutter hover any more
@@ -16468,6 +16521,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(dir) = zone.direction() {
                     if let Some(win) = &self.window {
                         let _ = win.drag_resize_window(dir);
+                        self.own_drag = OwnDrag::of(win);
                     }
                     return;
                 }
@@ -16555,6 +16609,7 @@ impl ApplicationHandler<AppEvent> for App {
                                 // half-state on X11 — the move gesture is inert.
                                 if let Some(win) = &self.window {
                                     let _ = win.drag_window();
+                                    self.own_drag = OwnDrag::of(win);
                                 }
                             }
                         }
@@ -22065,9 +22120,9 @@ mod scheduler_tests {
     //! The window itself can't run under `cargo test`, so every rule that keeps
     //! the loop at 0-CPU idle (or makes it wake) is a pure function tested here.
     use super::{
-        anim_expired, autohide_due, burst_drives_frames, focus_ask, main_finish_actions, main_tab_watched,
+        anim_expired, autohide_due, burst_drives_frames, focus_ask, focus_loss_hides, main_finish_actions, main_tab_watched,
         next_acquire_retry, parked_size, perf_idle_decision, press_unminimizes, summon_reopens, toggle_action,
-        AutohideDue, FocusAsk, IdleHud, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS, AUTOHIDE_GRAB_FAST_FOR,
+        AutohideDue, FocusAsk, FocusLoss, IdleHud, OwnDrag, SummonBy, ToggleAction, AUTOHIDE_GRACE_MS, AUTOHIDE_GRAB_FAST_FOR,
         AUTOHIDE_GRAB_SLOW_RECHECK, FOCUS_CHURN_GRACE, KEY_ECHO_GRACE, RAISE_RETRY_WINDOW,
     };
     use std::time::{Duration, Instant};
@@ -22373,6 +22428,52 @@ mod scheduler_tests {
     }
 
     // ── wall-clock animation expiry ──────────────────────────────────────────
+
+    #[test]
+    fn only_a_real_focus_loss_hides_the_terminal() {
+        let real = FocusLoss {
+            enabled: true,
+            shown: true,
+            summoning: false,
+            own_drag: false,
+            asking_key: false,
+            to_sibling: false,
+        };
+        assert!(focus_loss_hides(real));
+        for (why, l) in [
+            ("focus_autohide = false", FocusLoss { enabled: false, ..real }),
+            ("hidden already", FocusLoss { shown: false, ..real }),
+            ("still arriving", FocusLoss { summoning: true, ..real }),
+            ("Mutter takes the keyboard for our own drag", FocusLoss { own_drag: true, ..real }),
+            ("the desktop's dialog about the summon key", FocusLoss { asking_key: true, ..real }),
+            ("another JeTTY window", FocusLoss { to_sibling: true, ..real }),
+        ] {
+            assert!(!focus_loss_hides(l), "{why}");
+        }
+    }
+
+    #[test]
+    fn only_the_grab_of_our_own_drag_excuses_a_focus_loss() {
+        use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+        let (window, other) = (winit::window::WindowId::from(7), winit::window::WindowId::from(8));
+        let since = Instant::now();
+        let ms = Duration::from_millis;
+        let drag = OwnDrag { window, since };
+        assert!(drag.takes_focus(Some(window), since + ms(2)), "Mutter's keyboard leave");
+        assert!(!drag.takes_focus(Some(other), since + ms(2)), "another window lost it");
+        // KWin keeps the keyboard where it is during the drag and says nothing
+        // at its end: an Alt+Tab afterwards is a real focus loss.
+        assert!(!drag.takes_focus(Some(window), since + ms(900)));
+        let device_id = DeviceId::dummy();
+        let released = WindowEvent::MouseInput { device_id, state: ElementState::Released, button: MouseButton::Left };
+        assert!(OwnDrag::ended_by(&WindowEvent::Focused(true)));
+        assert!(OwnDrag::ended_by(&WindowEvent::CursorEntered { device_id }), "the pointer is back");
+        assert!(OwnDrag::ended_by(&released), "no drag came of the press");
+        // What the drag itself sends, and a motion that overtook its start.
+        assert!(!OwnDrag::ended_by(&WindowEvent::Focused(false)));
+        assert!(!OwnDrag::ended_by(&WindowEvent::CursorLeft { device_id }));
+        assert!(!OwnDrag::ended_by(&WindowEvent::CursorMoved { device_id, position: (1.0, 2.0).into() }));
+    }
 
     #[test]
     fn animations_end_by_wall_clock() {
