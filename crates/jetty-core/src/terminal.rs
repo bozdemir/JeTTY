@@ -3968,6 +3968,9 @@ impl Terminal {
                 }
                 if ended {
                     (self.output_ended, self.output_dropped) = (true, false);
+                } else if self.cur_cmd.as_ref().is_some_and(|c| c.started_at.is_some()) {
+                    // It ran, but a resize meanwhile dropped where it started.
+                    self.output_dropped = true;
                 }
                 // Run & Notify: emit a completion iff a command was open (a
                 // spurious lone D produces nothing). Independent of `marks`, so a
@@ -10870,6 +10873,24 @@ mod tests {
         assert_eq!(t.command_output(OutputOf::Last), Err(NoOutput::Empty));
         // `ls` before it is still found by its line.
         assert_eq!(output_of(&t, OutputOf::Line(line_showing(&t, "a  b"))), Ok("a  b".to_string()));
+    }
+
+    #[test]
+    fn a_first_command_resized_while_it_runs_did_finish() {
+        // Its marks went with the reflow, so its end found no block — and Copy
+        // Last Output said no command had finished yet.
+        let mut t = Terminal::new(60, 10);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07cc a.c\r\n");
+        t.resize(80, 10);
+        assert_eq!(t.command_output(OutputOf::Last), Err(NoOutput::NoCommand), "still running");
+        t.feed(b"cc b.c\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(t.command_output(OutputOf::Last), Err(NoOutput::Dropped));
+        t.feed(b"ls\r\n\x1b]133;C\x07f1\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(output_of(&t, OutputOf::Last), Ok("f1".to_string()), "the next one is found");
+        // An empty line at a first prompt finishes nothing.
+        let mut t = Terminal::new(60, 10);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(t.command_output(OutputOf::Last), Err(NoOutput::NoCommand));
     }
 
     #[test]
