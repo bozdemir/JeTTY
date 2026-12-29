@@ -7056,6 +7056,13 @@ impl App {
             }
             return true;
         }
+        // The copy chord, out of habit: `y`.
+        if chord == Some(input::KeyAction::Copy) {
+            if !event.repeat {
+                self.copy_mode_yank(s);
+            }
+            return true;
+        }
         self.copy_mode_key(s, event.physical_key, &event.logical_key, ctrl);
         true
     }
@@ -7067,8 +7074,9 @@ impl App {
     /// Esc, so help keeps Esc priority) captures every key while open: printable
     /// keys edit the query incrementally; Enter/F3 step older, Shift+Enter /
     /// Shift+F3 newer; Backspace pops; Esc / its chord close and CLEAR (no query
-    /// retention); the Paste chord pastes into the query; every other Ctrl/Cmd
-    /// chord is swallowed (alacritty-style). The two chords act once per press,
+    /// retention); the Paste chord pastes into the query; the Copy chord copies
+    /// a mouse selection; every other Ctrl/Cmd chord is swallowed
+    /// (alacritty-style). The two chords act once per press,
     /// like everywhere (`KeyAction::repeats`). Returns whether the key was
     /// consumed.
     fn overlay_key_bars(&mut self, s: Surface, event: &winit::event::KeyEvent) -> bool {
@@ -7120,6 +7128,11 @@ impl App {
                 self.search_close(s);
             }
             return true;
+        }
+        // The mouse selects under the open bar: the copy chord copies that, on
+        // the window's own path.
+        if chord_action == Some(input::KeyAction::Copy) && self.term_of(s).is_some_and(|t| t.has_selection()) {
+            return false;
         }
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => self.search_close(s),
