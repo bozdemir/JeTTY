@@ -796,7 +796,8 @@ enum HideCause {
     /// The focus-loss auto-hide: the focus has already gone to another app.
     FocusLoss,
     /// A summon taking the shown window to the pointer's monitor
-    /// (`summon_monitor = "pointer"`): it comes right back, there.
+    /// (`summon_monitor = "pointer"`) or, on Wayland, to the front
+    /// (`summon_reopens`): it comes right back, there.
     Move,
 }
 
@@ -4942,6 +4943,7 @@ impl App {
     /// in the main window. `Err` says why not.
     fn open_requested_tab(&mut self, request: crate::ipc::TabRequest) -> Result<(), String> {
         let idx = self.spawn_tab_running(request.cwd, request.argv)?;
+        self.close_main_layers();
         self.set_active_tab(idx);
         Ok(())
     }
@@ -4968,11 +4970,11 @@ impl App {
         // A close confirmation, rename box, tab menu or drag named a tab that
         // is gone; the active tab's hint/copy mode, menus, pointer gestures
         // and hover go with it (the reset every removal does; none needs a
-        // tab). A quit dialog left open would greet the next summon — it was
-        // about the tabs that just went.
+        // tab). A quit dialog or a palette left open would greet the next
+        // summon's fresh tab.
         self.drop_stale_tab_refs();
         self.entered_new_active_tab();
-        self.confirm_quit = false;
+        self.close_main_layers();
         if self.visible {
             // The one hide routine, as F9's (Wayland: the window closes).
             self.hide_main_window(HideCause::User, event_loop);
@@ -5288,7 +5290,11 @@ impl App {
         // A USER reattach also brings a shown one forward — un-minimized, raised
         // and focused, like `jetty --show`: with focus_autohide off the main
         // window is often minimized or behind others, and the tab vanished into
-        // it with nothing coming up.
+        // it with nothing coming up — on the tab, not on what was left open
+        // over the main window's own.
+        if by == SummonBy::User {
+            self.close_main_layers();
+        }
         if !self.visible || by == SummonBy::User {
             self.set_visibility_by(true, by, event_loop);
         }
@@ -6184,27 +6190,56 @@ impl App {
             if layer == owner || layer.stays_under(owner) {
                 continue;
             }
-            match layer {
-                Layer::Palette => self.close_palette(s),
-                Layer::Help => {
-                    if let Some(ov) = self.ov_of_mut(s) {
-                        ov.help_open = false;
-                    }
-                    self.paint_surface(s);
+            self.close_layer(s, layer);
+        }
+    }
+
+    /// Close `layer` of window `s` without an answer: a question is cancelled,
+    /// a tab rename commits (as by a click elsewhere), the rest go as by Esc.
+    fn close_layer(&mut self, s: Surface, layer: Layer) {
+        match layer {
+            Layer::Confirm => {
+                self.confirm_quit = false;
+                self.confirm_close = None;
+                self.request_main_paint();
+            }
+            Layer::Palette => self.close_palette(s),
+            Layer::Help => {
+                if let Some(ov) = self.ov_of_mut(s) {
+                    ov.help_open = false;
                 }
-                Layer::Menu => self.dismiss_surface_menus(s),
-                Layer::Rename => self.commit_rename(),
-                Layer::Hint => self.exit_hint_mode(s),
-                Layer::Copy => self.cancel_copy_mode(s),
-                Layer::Search => self.search_close(s),
-                Layer::Welcome => {
-                    self.welcome_open = false;
-                    self.request_main_paint();
-                }
-                // Nothing closes a confirmation (it stays under every layer).
-                Layer::Confirm => {}
+                self.paint_surface(s);
+            }
+            Layer::Menu => self.dismiss_surface_menus(s),
+            Layer::Rename => self.commit_rename(),
+            Layer::Hint => self.exit_hint_mode(s),
+            Layer::Copy => self.cancel_copy_mode(s),
+            Layer::Search => self.search_close(s),
+            Layer::Welcome => {
+                self.welcome_open = false;
+                self.request_main_paint();
             }
         }
+    }
+
+    /// Close what is left open over the main window's tab (`Layer::outlives_hide`
+    /// says what may stay): the window leaves the screen, or a tab comes up in
+    /// it from outside (`jetty --new-tab`, a detached window's command). What
+    /// the user types next is meant for the shell — a forgotten "Quit JeTTY?"
+    /// swallowed it, and the command's Enter ended every shell.
+    fn close_main_layers(&mut self) {
+        for layer in self.open_layers(Surface::Main) {
+            if !layer.outlives_hide() {
+                self.close_layer(Surface::Main, layer);
+            }
+        }
+    }
+
+    /// Bring the main window up on its active tab at the asking of another
+    /// window or process.
+    fn reveal_main(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_main_layers();
+        self.set_visibility(true, event_loop);
     }
 
     /// The run-selection source for window `s`.
@@ -7576,7 +7611,7 @@ impl App {
         // From a detached window, commands that act on the MAIN window raise it.
         let reveal_main = |app: &mut Self, event_loop: &ActiveEventLoop| {
             if s != Surface::Main {
-                app.set_visibility(true, event_loop);
+                app.reveal_main(event_loop);
             }
         };
         match cmd {
@@ -7853,9 +7888,9 @@ impl App {
             },
             C::Hide => self.set_visibility(false, event_loop),
             C::Quit => {
+                reveal_main(self, event_loop);
                 self.confirm_quit = true;
                 self.request_main_paint();
-                reveal_main(self, event_loop);
             }
             // Chrome (visuals v2): pickers / toggles over the chrome settings.
             C::SetTabStyle(_)
@@ -10649,9 +10684,13 @@ impl App {
         self.persister.borrow_mut().flush();
         // The matching button-release never arrives once hidden — end the
         // pointer gestures so none resumes stuck on the next summon — and
-        // close the menus: a summon never brings one back.
+        // close the menus: a summon never brings one back. Nor a question,
+        // the palette or a rename box, unless this is that summon.
         self.reset_main_pointer();
         self.dismiss_menus();
+        if cause != HideCause::Move {
+            self.close_main_layers();
+        }
         // Clear the remaining self-drive terms whose ONLY expiry point is inside
         // RedrawRequested — which a hidden (orderOut) window never receives on
         // macOS — so they can't pin about_to_wait in Poll and spin 100% CPU while
@@ -10881,7 +10920,7 @@ impl App {
                 .as_deref()
                 .is_some_and(|w| summon_reopens(by, self.main_focused, jetty_platform::hide_kind(w)))
         {
-            self.set_visibility_by(false, by, event_loop);
+            self.hide_main_window(HideCause::Move, event_loop);
         }
         // `summon_monitor = "pointer"`: the monitor under the pointer, asked
         // once per summon. A window shown on another one is taken off screen
@@ -12181,21 +12220,21 @@ impl App {
                         // the main window.
                         let cwd = self.detached.get(pos).and_then(|dw| dw.tab.pty.cwd());
                         if self.new_tab_with_cwd(cwd).is_some() {
-                            self.set_visibility(true, event_loop);
+                            self.reveal_main(event_loop);
                         }
                         return;
                     }
                     input::KeyAction::NextTab | input::KeyAction::PrevTab => {
                         if !self.tabs.is_empty() {
                             self.switch_tab(action == input::KeyAction::NextTab);
-                            self.set_visibility(true, event_loop);
+                            self.reveal_main(event_loop);
                         }
                         return;
                     }
                     input::KeyAction::SelectTab(n) => {
                         if !self.tabs.is_empty() {
                             self.select_tab(*n);
-                            self.set_visibility(true, event_loop);
+                            self.reveal_main(event_loop);
                         }
                         return;
                     }
@@ -15787,6 +15826,23 @@ impl ApplicationHandler<AppEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
+                // Closed from the taskbar while minimized or behind other
+                // windows, the question would wait unseen: the window comes
+                // forward with it. (Alt+F4's own key grab is no focus loss,
+                // as F9's is none.)
+                let in_front = toggle_action(
+                    self.visible,
+                    self.main_focused,
+                    self.main_occluded,
+                    self.summon_settle_until,
+                    self.focus_lost_at,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                ) == ToggleAction::Hide;
+                if !in_front {
+                    self.set_visibility(true, event_loop);
+                }
                 self.confirm_quit = true;
                 self.request_main_paint();
             }
@@ -23317,6 +23373,34 @@ mod window_parity_tests {
         // + close_exited_tabs (2) + resumed (1) + drag_reorder_tab (1: the SAME
         // tab re-indexed by a reorder — not a change, so its state must stay).
         assert_eq!(assigns, 10, "a new direct `self.active` assignment — use set_active_tab");
+    }
+
+    /// The body of the `App` method that starts with `head`.
+    fn method_body<'a>(src: &'a str, head: &str) -> &'a str {
+        let body = &src[src.find(head).unwrap_or_else(|| panic!("no {head}"))..];
+        &body[..body.find("\n    }\n").expect("the method's end")]
+    }
+
+    /// Tripwire: every way the main window leaves the screen, and every way a
+    /// tab comes up in it from outside it, closes the layers left open there
+    /// (`Layer::outlives_hide`) — each of these was a way for the next
+    /// command's Enter to answer a forgotten "Quit JeTTY?".
+    #[test]
+    fn a_leftover_question_never_meets_the_next_command() {
+        let src = include_str!("app.rs");
+        for head in [
+            "    fn hide_main_window(",
+            "    fn open_requested_tab(",
+            "    fn out_of_tabs(",
+            "    fn reattach_tab_by(",
+            "    fn reveal_main(",
+        ] {
+            assert!(method_body(src, head).contains("self.close_main_layers();"), "{head}");
+        }
+        // A detached window's commands on the main window go through
+        // `reveal_main`, never a bare summon.
+        let detached = method_body(src, "    fn handle_detached_event(");
+        assert!(detached.contains("self.reveal_main(event_loop)") && !detached.contains("self.set_visibility("));
     }
 
     /// Tripwire: a main-window event winit delivers after the last tab closed

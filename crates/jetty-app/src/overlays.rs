@@ -61,6 +61,15 @@ impl Layer {
             (_, Confirm) | (Confirm, _) | (Palette | Menu | Rename, Search) | (Menu, Copy)
         )
     }
+
+    /// Whether this open layer is still there after the main window was hidden
+    /// and summoned again (`App::close_main_layers`): the search bar with its
+    /// marks in the text, and the welcome splash, which takes no key. Every
+    /// other layer took the letters typed for the shell, and a question their
+    /// Enter.
+    pub fn outlives_hide(self) -> bool {
+        matches!(self, Layer::Search | Layer::Welcome)
+    }
 }
 
 /// How often an open search re-collects its matches while output streams in
@@ -725,6 +734,16 @@ mod tests {
         for owner in LAYERS {
             assert!(open(&[Layer::Confirm], owner).contains(&Layer::Confirm), "{owner:?}");
         }
+    }
+
+    /// F9, the auto-hide and `jetty --new-tab` leave nothing over the tab that
+    /// would take the next command's keys: a "Quit JeTTY?" from before the
+    /// hide answered itself with that command's Enter. Whatever else is open,
+    /// the shell — or the search bar the user left on it — is next.
+    #[test]
+    fn nothing_that_answers_or_swallows_the_next_command_outlives_a_hide() {
+        let left: Vec<Layer> = LAYERS.iter().copied().filter(|l| l.outlives_hide()).collect();
+        assert_eq!(left, [Layer::Search, Layer::Welcome]);
     }
 
     /// The welcome splash is gone once anything takes the window — save a
