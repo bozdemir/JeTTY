@@ -3161,12 +3161,16 @@ impl Terminal {
         i + 1
     }
 
-    /// Whether the scanner splits `kind` out into a sub-slice of its own: only
+    /// Whether the scanner splits `kind` out into a sub-slice of its own: an
+    /// alternate-screen toggle always (rare; an image sent along with one is
+    /// stored for the screen that shows, and leaving a screen forgets its
+    /// images). The others only
     /// while anchors exist, and — for ED 2 / SU / DL, which can only move the
     /// PRIMARY scrollback — not on the alt screen, where TUIs scroll constantly
     /// (`abs_top` is frozen there; splitting would only cost a piece each).
     fn isolates(&self, kind: IsolatedSeq) -> bool {
-        self.has_anchors() && !(kind.scrolls_a_screen() && self.term.mode().contains(TermMode::ALT_SCREEN))
+        matches!(kind, IsolatedSeq::AltToggle)
+            || self.has_anchors() && !(kind.scrolls_a_screen() && self.term.mode().contains(TermMode::ALT_SCREEN))
     }
 
     /// At most how many lines `kind` (ED 2 / SU / DL, about to run on the primary
@@ -3742,7 +3746,8 @@ impl Terminal {
     ///   bash's readline repaints only the last line of a multi-line PS1, so the
     ///   wipe would erase the rest for good);
     /// * nothing but blank lines exists ABOVE that prompt's line — output printed
-    ///   before the first prompt (login banner, motd, fastfetch) must survive;
+    ///   before the first prompt (login banner, motd, fastfetch) must survive —
+    ///   and no image anywhere: the rows a logo covers are blank cells;
     /// * the cursor is still on the prompt's INPUT line — its `B` mark when the
     ///   integration sends one, else the `A` line — or on rows soft-wrapped from
     ///   it (typed input longer than a row), within [`CLEAN_PROMPT_MAX_ROWS`].
@@ -3760,6 +3765,7 @@ impl Terminal {
             || self.scan != Scan::Ground
             || self.sync_deadline().is_some()
             || self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !self.placements.is_empty()
         {
             return false;
         }
@@ -5189,7 +5195,7 @@ impl Terminal {
         // Run & Notify state survives: a command running across the resize
         // still yields its completion.
         let images = std::mem::take(&mut self.placements);
-        let moved = self.find_image_rows(image_rows.len());
+        let moved = self.find_image_rows(&image_rows);
         self.drop_anchors();
         self.clear_alt_placements();
         // A reflow also invalidates any in-progress Kitty chunk accumulation
@@ -5197,16 +5203,15 @@ impl Terminal {
         self.reset_kitty_chunks();
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.abs_top = self.term.grid().history_size() as i64;
-            if let Some(moved) = moved {
-                for mut p in images {
-                    let Ok(k) = image_rows.binary_search(&p.abs_line) else { continue };
-                    p.abs_line = self.abs_top + i64::from(moved[k]);
-                    p.anchor_at(usize::from(p.col), cols);
-                    self.placement_bytes += p.image.rgba.len() as u64;
-                    self.placements.push_back(p);
-                }
-                self.prune_placements(self.term.grid().history_size());
+            for mut p in images {
+                let Ok(k) = image_rows.binary_search_by_key(&p.abs_line, |&(abs, _)| abs) else { continue };
+                let Some(line) = moved[k] else { continue };
+                p.abs_line = self.abs_top + i64::from(line);
+                p.anchor_at(usize::from(p.col), cols);
+                self.placement_bytes += p.image.rgba.len() as u64;
+                self.placements.push_back(p);
             }
+            self.prune_placements(self.term.grid().history_size());
         }
         // Reflow moved every line (the epoch bump above tells the search):
         // re-collect the whole grid. Cheap no-op when no search is active.
@@ -5214,14 +5219,16 @@ impl Terminal {
     }
 
     /// Before a reflow: tag column 0 of every primary-screen image's anchor
-    /// row with [`SIXEL_CELL`] (unused on the primary screen), so the rows can
-    /// be found where alacritty's reflow puts them — it never splits column 0
-    /// off a row, nor merges the line-fed rows an image reserves. Returns the
-    /// tagged rows' absolute lines, ascending; none on the alt screen, where
-    /// the primary grid is out of reach (its images go, correct-or-absent).
+    /// row — [`SIXEL_CELL`] (unused on the primary screen), and the row's place
+    /// in the returned list as its underline color — so each row can be found
+    /// where alacritty's reflow puts it: it never splits column 0 off a row, nor
+    /// merges the line-fed rows an image reserves. Returns the tagged rows'
+    /// absolute lines, ascending, with the color to put back; none on the alt
+    /// screen, where the primary grid is out of reach (its images go,
+    /// correct-or-absent).
     #[cold]
     #[inline(never)]
-    fn tag_image_rows(&mut self) -> Vec<i64> {
+    fn tag_image_rows(&mut self) -> Vec<(i64, Option<Color>)> {
         if self.placements.is_empty() || self.term.mode().contains(TermMode::ALT_SCREEN) {
             return Vec::new();
         }
@@ -5231,32 +5238,57 @@ impl Terminal {
         let mut rows: Vec<i64> = self.placements.iter().map(|p| p.abs_line).filter(|a| lines.contains(&(a - top))).collect();
         rows.sort_unstable();
         rows.dedup();
-        for &abs in &rows {
-            grid[Line((abs - top) as i32)][Column(0)].flags.insert(SIXEL_CELL);
-        }
-        rows
+        let tag = |(k, abs): (usize, i64)| {
+            let cell = &mut grid[Line((abs - top) as i32)][Column(0)];
+            let color = cell.underline_color();
+            cell.flags.insert(SIXEL_CELL);
+            let [r, g, b, _] = (k as u32).to_le_bytes();
+            cell.set_underline_color(Some(Color::Spec(Rgb { r, g, b })));
+            (abs, color)
+        };
+        rows.into_iter().enumerate().map(tag).collect()
     }
 
-    /// After the reflow: the grid lines of the `n` rows [`Terminal::tag_image_rows`]
-    /// tagged, top to bottom, untagging them. `None` unless all `n` are found:
-    /// rows the reflow dropped (history overflow, empty rows below the cursor,
-    /// a wipe) leave no way to tell which image went with them.
+    /// After the reflow: the grid line each of the `rows` that
+    /// [`Terminal::tag_image_rows`] tagged is on now, untagging them. `None` for
+    /// one the reflow dropped (a scrollback that overflowed, empty rows below the
+    /// cursor) or joined to the row above it (a soft-wrapped one): its images go,
+    /// and no other.
     #[cold]
     #[inline(never)]
-    fn find_image_rows(&mut self, n: usize) -> Option<Vec<i32>> {
-        if n == 0 {
-            return None;
+    fn find_image_rows(&mut self, rows: &[(i64, Option<Color>)]) -> Vec<Option<i32>> {
+        let mut found = vec![None; rows.len()];
+        if rows.is_empty() {
+            return found;
         }
         let grid = self.term.grid_mut();
-        let mut found = Vec::with_capacity(n);
-        for l in grid.topmost_line().0..=grid.bottommost_line().0 {
-            let flags = &mut grid[Line(l)][Column(0)].flags;
-            if flags.contains(SIXEL_CELL) {
-                flags.remove(SIXEL_CELL);
-                found.push(l);
+        let lines = grid.topmost_line().0..grid.bottommost_line().0 + 1;
+        let mut untag = |l: i32, c: usize| {
+            let cell = &mut grid[Line(l)][Column(c)];
+            if !cell.flags.contains(SIXEL_CELL) {
+                return None;
+            }
+            cell.flags.remove(SIXEL_CELL);
+            let Some(Color::Spec(Rgb { r, g, b })) = cell.underline_color() else { return None };
+            let k = u32::from_le_bytes([r, g, b, 0]) as usize;
+            cell.set_underline_color(rows.get(k)?.1);
+            Some(k)
+        };
+        for l in lines.clone() {
+            if let Some(k) = untag(l, 0) {
+                found[k] = Some(l);
             }
         }
-        (found.len() == n).then_some(found)
+        // One that is missing may be inside a row now, where it must not stay: a
+        // later reflow could bring it to a column 0 again.
+        if found.contains(&None) {
+            for l in lines {
+                for c in 1..self.cols {
+                    untag(l, c);
+                }
+            }
+        }
+        found
     }
 
     /// Whether the shell child process has exited (or the terminal requested
@@ -11553,13 +11585,66 @@ mod tests {
     }
 
     #[test]
+    fn an_image_lost_from_a_full_scrollback_takes_no_other_with_it() {
+        // Narrowing rewraps long lines, a full scrollback drops its oldest rows,
+        // and one image on them took every image, the ones on screen included.
+        let mut t = Terminal::new(80, 24);
+        t.set_cell_px(10.0, 10.0);
+        t.set_scrollback_lines(300);
+        t.feed(b"first\r\n".repeat(30).as_slice());
+        t.feed(&red_rgba_2x2(",i=1"));
+        t.feed(b"\r\n");
+        for _ in 0..240 {
+            t.feed(format!("{}\r\n", "w".repeat(75)).as_bytes());
+        }
+        t.feed(b"new\r\n");
+        t.feed(&red_rgba_2x2(",i=2"));
+        assert_eq!(t.placements.len(), 2);
+        t.resize(60, 24);
+        assert_eq!(t.placements.iter().map(|p| p.kitty_id).collect::<Vec<_>>(), [Some(2)]);
+        assert_eq!(t.placements[0].abs_line, abs_line_of(&t, "new").unwrap() + 1);
+        assert_eq!(t.placement_bytes, 16);
+        // Nor does one on the empty rows below the cursor, which a shrink cuts off.
+        let mut t = Terminal::new(20, 6);
+        t.set_cell_px(10.0, 10.0);
+        t.feed(b"a\r\n");
+        t.feed(&red_rgba_2x2(",i=1,C=1"));
+        t.feed(b"\r\n\r\n\r\n\r\n");
+        t.feed(&red_rgba_2x2(",i=2,C=1"));
+        t.feed(b"\x1b[2;1H");
+        t.resize(20, 3);
+        let left: Vec<_> = t.placements.iter().map(|p| (p.kitty_id, p.abs_line)).collect();
+        assert_eq!(left, [(Some(1), abs_line_of(&t, "a").unwrap() + 1)]);
+    }
+
+    #[test]
+    fn a_logo_above_the_first_prompt_survives_a_resize() {
+        // The wipe of a clean prompt looked at the cells above it, and those an
+        // image covers are blank: an rc file's logo went with the first resize.
+        let mut t = Terminal::new(40, 10);
+        t.set_cell_px(10.0, 10.0);
+        t.feed(&red_rgba_2x2(",c=8,r=3"));
+        t.feed(b"\r\n");
+        t.feed(P10K_PROMPT);
+        assert_eq!(t.visible_images().len(), 1);
+        t.resize(41, 10);
+        assert_eq!(t.visible_images().len(), 1);
+    }
+
+    #[test]
     fn images_never_land_on_another_row_after_a_resize() {
-        // Random output — long lines that rewrap, images under marker lines, a
-        // small scrollback — through random resizes: every image left is right
-        // under its marker. One may be dropped (correct-or-absent), never moved.
+        // Random output — long lines that rewrap, images, a small scrollback —
+        // through random resizes: every image left is on its row, told by a
+        // character of its own in the row's first cell. One may be dropped
+        // (correct-or-absent), never moved.
+        let own = |k: usize| char::from_u32(0xE000 + k as u32).unwrap();
         let mut r = Rng(0x1234_5678_9abc_def1);
         let (mut carried, mut dropped) = (0, 0);
-        for _ in 0..80 {
+        for n in 0..240 {
+            // Two thirds of the runs also move up and write over what is there:
+            // images on rows a resize joins to the one above or cuts off below
+            // the cursor, which must not shift the others.
+            let hard = n >= 80;
             let mut t = Terminal::new(10 + r.below(30), 3 + r.below(10));
             t.set_cell_px(10.0, 10.0);
             t.set_scrollback_lines(r.pick(&[0usize, 4, 20, 1000]));
@@ -11568,7 +11653,7 @@ mod tests {
                 match r.below(5) {
                     0 => {
                         k += 1;
-                        t.feed(format!("m{k}:\r\n").as_bytes());
+                        t.feed(format!("\r{}\r", own(k)).as_bytes());
                         t.feed(&red_rgba_2x2(&format!(",i={k},c=2,r={}", 1 + r.below(3))));
                     }
                     1 => {
@@ -11578,16 +11663,28 @@ mod tests {
                     2 | 3 => {
                         let before = t.placements.len();
                         t.resize(10 + r.below(30), 3 + r.below(10));
-                        carried += t.placements.len();
-                        dropped += before - t.placements.len();
+                        if !hard {
+                            carried += t.placements.len();
+                            dropped += before - t.placements.len();
+                        }
+                    }
+                    _ if hard => {
+                        if r.below(2) == 0 {
+                            t.feed(&vec![b'y'; r.below(90)]);
+                            t.feed(&red_rgba_2x2(",c=1,r=1"));
+                        }
+                        t.feed(format!("\x1b[{}A\r\n", r.below(4)).as_bytes());
                     }
                     _ => t.feed(b"\r\n"),
                 }
+                let grid = t.term.grid();
+                assert!(t.term.grid().display_iter().all(|c| !c.flags.contains(SIXEL_CELL)), "no tag is left behind");
                 for p in &t.placements {
-                    let marker = format!("m{}:", p.kitty_id.unwrap());
-                    if let Some(line) = abs_line_of(&t, &marker) {
-                        assert_eq!(p.abs_line, line + 1, "image {marker} moved");
-                    }
+                    let Some(k) = p.kitty_id.map(|id| own(id as usize)) else { continue };
+                    let cells = (grid.topmost_line().0..=grid.bottommost_line().0).flat_map(|l| (0..t.cols).map(move |c| (l, c)));
+                    // Written over since: nothing tells its row.
+                    let Some((l, c)) = cells.into_iter().find(|&(l, c)| grid[Line(l)][Column(c)].c == k) else { continue };
+                    assert_eq!((p.abs_line - t.abs_top, 0), (i64::from(l), c), "run {n}: an image moved");
                 }
             }
         }
@@ -11993,6 +12090,27 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn an_image_sent_with_the_screen_switch_belongs_to_the_new_screen() {
+        // A TUI enters the alternate screen and sends its first image in one
+        // synchronized update. With no prompt mark in the tab (a program run in
+        // place of the shell) vte still held the switch when the image came: it
+        // was stored for the primary screen, and `a=p` answered ENOENT.
+        let mut t = Terminal::new(20, 5);
+        t.set_cell_px(10.0, 10.0);
+        t.feed(b"\x1b[?2026h\x1b[?1049h\x1b[2J");
+        t.feed(&red_rgba_2x2(",i=7,q=1"));
+        t.feed(b"\x1b[?2026l");
+        t.feed(&apc("a=p,i=7"));
+        assert_eq!(String::from_utf8_lossy(&t.drain_pty_writes()), "\x1b_Gi=7;OK\x1b\\");
+        // The next program does not find it, though the switch out and in came
+        // in one read.
+        t.feed(b"\x1b[?1049l\x1b[?1049h");
+        t.feed(&apc("a=p,i=7"));
+        let reply = String::from_utf8_lossy(&t.drain_pty_writes()).into_owned();
+        assert!(reply.contains("ENOENT"), "{reply:?}");
+    }
 
     #[test]
     fn kitty_split_across_feeds_resumes() {
