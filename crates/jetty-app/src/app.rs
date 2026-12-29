@@ -2416,23 +2416,43 @@ fn url_scheme_allowed(url: &str) -> bool {
 /// --hyperlink` over SSH print `file://devbox/…`) is refused with a pill: GLib
 /// (`gio open`) opened the LOCAL file of that name, plain xdg-open a path
 /// relative to JeTTY's directory, KIO a network share on a host the program
-/// output chose. `Err(None)`: a scheme outside the allowlist (no pill).
+/// output chose. `Err(None)`: a scheme outside the allowlist (no pill). A URL
+/// is ASCII: what is not in it is percent-encoded ([`encode_url`]).
 fn link_open_target(url: &str, hostname: &str) -> Result<String, Option<String>> {
     if !url_scheme_allowed(url) {
         return Err(None);
     }
     let Some(rest) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &url[7..]) else {
-        return Ok(url.to_string());
+        return Ok(encode_url(url));
     };
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let here = host.is_empty()
         || host.eq_ignore_ascii_case("localhost")
         || (!hostname.is_empty() && host.eq_ignore_ascii_case(hostname));
     if here {
-        return Ok(format!("file://{}", if path.is_empty() { "/" } else { path }));
+        return Ok(encode_url(&format!("file://{}", if path.is_empty() { "/" } else { path })));
     }
     let host = jetty_core::untrusted::display(host, 64).unwrap_or_default();
     Err(Some(format!("Not opened: the file is on {host}, not on this machine")))
+}
+
+/// `url` with every byte past ASCII after its host percent-encoded, as browsers
+/// send it: `…/wiki/Türkiye` is a URL only as `…/wiki/T%C3%BCrkiye`, and not
+/// every opener between the click and the browser mends it. What is escaped
+/// already stays as it is; a host in another script (an OSC 8 link's) is the
+/// browser's to read.
+fn encode_url(url: &str) -> String {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let tail = url[host..].find(['/', '?', '#']).map_or(url.len(), |i| host + i);
+    let mut out = url[..tail].to_string();
+    for c in url[tail..].chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            out.extend(c.encode_utf8(&mut [0; 4]).bytes().map(|b| format!("%{b:02X}")));
+        }
+    }
+    out
 }
 
 /// This machine's host name (`gethostname`), to tell a local `file://` link
@@ -22273,6 +22293,19 @@ mod url_open_tests {
         assert!(msg.contains("devbox"), "{msg}");
         // Other schemes: refused without a pill, as before.
         assert_eq!(link_open_target("mailto:me@example.com", "myhost"), Err(None));
+    }
+
+    #[test]
+    fn what_opens_is_a_valid_url() {
+        let ok = |url: &str, want: &str| assert_eq!(link_open_target(url, "myhost"), Ok(want.to_string()), "{url}");
+        ok("https://tr.wikipedia.org/wiki/Türkiye", "https://tr.wikipedia.org/wiki/T%C3%BCrkiye");
+        ok("https://x.io?q=ığ#日", "https://x.io?q=%C4%B1%C4%9F#%E6%97%A5");
+        ok("file:///home/burak/Masaüstü/%C3%B6dev.pdf", "file:///home/burak/Masa%C3%BCst%C3%BC/%C3%B6dev.pdf");
+        ok("file://myhost/ö", "file:///%C3%B6");
+        // Escapes, and everything a URL may hold, stay as they are.
+        ok("https://x.io/a%20b/(c)?d=e&f=%C3%B6#g", "https://x.io/a%20b/(c)?d=e&f=%C3%B6#g");
+        // An OSC 8 link's own host is the browser's to read.
+        ok("https://bücher.de/ü", "https://bücher.de/%C3%BC");
     }
 
     #[test]

@@ -192,6 +192,20 @@ fn grapheme_text(base: char, marks: &[char]) -> String {
     text
 }
 
+/// [`WIDE_SPACER`] for a cell that is only part of a wide char: its second half,
+/// or the blank left at the end of a row when it wrapped.
+fn half_cell(cell: &alacritty_terminal::term::cell::Cell) -> Option<char> {
+    cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER).then_some(WIDE_SPACER)
+}
+
+/// What a scan for links, file names or hints reads in `cell`: [`half_cell`]'s
+/// marker, which the scans step over, a space for text the user cannot see
+/// ([`Unseen`]: `https://good.example` followed by a concealed `@evil.example`
+/// is a link to good.example, as it reads), else its char.
+fn scanned_char(cell: &alacritty_terminal::term::cell::Cell, unseen: &mut Unseen<'_>) -> char {
+    half_cell(cell).unwrap_or_else(|| if unseen.hides(cell) { ' ' } else { cell.c })
+}
+
 /// Whether the marks are in ascending `prompt` order (see `Terminal::marks_sorted`).
 fn marks_ascending(marks: &VecDeque<CmdBlock>) -> bool {
     marks.iter().zip(marks.iter().skip(1)).all(|(a, b)| a.prompt <= b.prompt)
@@ -5711,7 +5725,7 @@ impl Terminal {
     fn line_match_at(&self, pt: Point, find: LineFinder) -> Option<LinkHit> {
         let display_offset = self.term.grid().display_offset();
         let (start_line, chars, s, e) = self.logical_line_match(pt, find)?;
-        let uri: String = chars[s..e].iter().collect();
+        let uri = self.scanned_text(start_line, &chars, s, e);
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();
         for i in s..e {
             let term_line = start_line + (i / self.cols) as i32;
@@ -5735,10 +5749,7 @@ impl Terminal {
     /// (unwrapped) line is assembled around `pt` — a row continues onto the
     /// next when ITS last cell carries WRAPLINE — at most
     /// [`crate::url::MAX_WRAP_WALK`] rows each way, exactly `cols` chars per row
-    /// with wide-char spacers blanked to ' ' (same rule as `snapshot`) so cell
-    /// and char indices stay aligned — and so are cells the user cannot see
-    /// ([`Unseen`]): `https://good.example` followed by a concealed
-    /// `@evil.example` is a link to good.example, as it reads.
+    /// ([`scanned_char`]), so cell and char indices stay aligned.
     fn logical_line_match(
         &self,
         pt: Point,
@@ -5771,17 +5782,32 @@ impl Terminal {
         for l in start_line..=end_line {
             let row = &grid[Line(l)];
             for c in 0..self.cols {
-                let cell = &row[Column(c)];
-                chars.push(if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || unseen.hides(cell) {
-                    ' '
-                } else {
-                    cell.c
-                });
+                chars.push(scanned_char(&row[Column(c)], &mut unseen));
             }
         }
         let idx = (pt.line.0 - start_line) as usize * self.cols + pt.column.0;
         let (s, e) = find(&chars, idx)?;
         Some((start_line, chars, s, e))
+    }
+
+    /// The text of `chars[s..e]`, scanned from the logical line whose first row
+    /// is `first`, as it reads: nothing for the other half of a wide char, and
+    /// each char with the marks on its cell (`u` + U+0308 — how macOS spells the
+    /// `ü` of a file name) but for the invisible ones.
+    fn scanned_text(&self, first: i32, chars: &[char], s: usize, e: usize) -> String {
+        let grid = self.term.grid();
+        let mut text = String::with_capacity(e - s);
+        for (i, &c) in chars.iter().enumerate().take(e).skip(s) {
+            if c == WIDE_SPACER {
+                continue;
+            }
+            text.push(c);
+            let cell = &grid[Line(first + (i / self.cols) as i32)][Column(i % self.cols)];
+            if let Some(marks) = cell.zerowidth().filter(|_| cell.c == c) {
+                text.extend(marks.iter().take(GRAPHEME_MAX_MARKS).filter(|&&m| !crate::untrusted::hides_text(m)));
+            }
+        }
+        text
     }
 
     /// The plain-text URL covering buffer point `pt`, as its first and last
@@ -5794,8 +5820,8 @@ impl Terminal {
 
     /// Scan every visible URL / file-path / git-hash / IPv4 token for HINT MODE
     /// (Ctrl+Shift+H). Runs ONCE per key press (never per frame): it assembles
-    /// each visible logical line (WRAPLINE-joined, wide spacers blanked, exactly
-    /// like [`Terminal::link_at`]), [`crate::hints::scan_line`]s it, and maps each
+    /// each visible logical line (WRAPLINE-joined, read exactly
+    /// like [`Terminal::link_at`] does), [`crate::hints::scan_line`]s it, and maps each
     /// token back to VIEWPORT `(row, col_start, col_end)` spans (visible rows
     /// only). A wrapped token straddling the top (row 0) or bottom (row `rows-1`)
     /// edge extends its WRAPLINE walk BEYOND the viewport (capped at
@@ -5855,19 +5881,13 @@ impl Terminal {
                 gs -= 1;
             }
             // Assemble the group's chars: exactly `cols` per row so char index i
-            // maps back to cell (gs + i/cols, i % cols); wide spacers and text
-            // the user cannot see (as in `link_at`) → ' '.
+            // maps back to cell (gs + i/cols, i % cols).
             let mut chars: Vec<char> =
                 Vec::with_capacity(((ge - gs + 1) as usize) * self.cols);
             for l in gs..=ge {
                 let row = &grid[Line(l)];
                 for c in 0..self.cols {
-                    let cell = &row[Column(c)];
-                    chars.push(if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || unseen.hides(cell) {
-                        ' '
-                    } else {
-                        cell.c
-                    });
+                    chars.push(scanned_char(&row[Column(c)], &mut unseen));
                 }
             }
             for (s, e, kind) in crate::hints::scan_line(&chars).into_iter().rev() {
@@ -5891,21 +5911,21 @@ impl Terminal {
                 if spans.is_empty() {
                     continue;
                 }
-                let text: String = chars[s..e].iter().collect();
+                let text = self.scanned_text(gs, &chars, s, e);
                 if !seen.insert(text.clone()) {
                     continue; // dedup identical on-screen tokens
                 }
                 let at = (self.abs_top + (gs + (s / self.cols) as i32) as i64, s % self.cols);
                 // The cell after it: in its logical line, else the next row's first.
                 let next = chars.get(e).copied().unwrap_or_else(|| {
-                    if ge < bottom {
-                        let cell = &grid[Line(ge + 1)][Column(0)];
-                        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { ' ' } else { cell.c }
-                    } else {
-                        ' '
+                    if ge >= bottom {
+                        return ' ';
                     }
+                    let cell = &grid[Line(ge + 1)][Column(0)];
+                    half_cell(cell).unwrap_or(cell.c)
                 });
-                tokens.push(HintToken { text, kind, spans, at, epoch: self.anchor_epoch, next });
+                let cells = chars[s..e].iter().collect();
+                tokens.push(HintToken { text, kind, spans, at, epoch: self.anchor_epoch, cells, next });
                 if tokens.len() >= TOKEN_CAP {
                     break 'lines;
                 }
@@ -5932,11 +5952,10 @@ impl Terminal {
         let view_top = self.abs_top - grid.display_offset() as i64;
         let (line, col) = tok.at;
         let mut chip = None;
-        // One char per cell, a wide char's spacer read as ' ' — as scanned —
-        // and the cell after it unchanged too: a line still being printed at
-        // the scan has not grown the token since.
-        let len = tok.text.chars().count();
-        for (i, ch) in tok.text.chars().chain([tok.next]).enumerate() {
+        // One char per cell, as scanned — and the cell after it unchanged too: a
+        // line still being printed at the scan has not grown the token since.
+        let len = tok.cells.chars().count();
+        for (i, ch) in tok.cells.chars().chain([tok.next]).enumerate() {
             let abs = line + ((col + i) / self.cols) as i64;
             let c = (col + i) % self.cols;
             let after = i == len;
@@ -5947,8 +5966,7 @@ impl Terminal {
                 return None;
             }
             let cell = &grid[Line((abs - self.abs_top) as i32)][Column(c)];
-            let got = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { ' ' } else { cell.c };
-            if got != ch {
+            if half_cell(cell).unwrap_or(cell.c) != ch {
                 return None;
             }
             let row = abs - view_top;
@@ -8433,8 +8451,8 @@ mod tests {
 
     #[test]
     fn link_at_after_wide_chars_keeps_alignment() {
-        // Two CJK cells (each WIDE_CHAR + spacer) precede the URL; the spacer
-        // → ' ' rule keeps char indices == cell columns.
+        // Two CJK cells (each WIDE_CHAR + spacer) precede the URL: the spacers
+        // count, so char indices == cell columns.
         let mut t = Terminal::new(30, 5);
         t.feed("世界 https://x.io/a".as_bytes());
         // 世(0)+spacer(1) 界(2)+spacer(3) space(4) URL cols 5..=18.
@@ -8442,6 +8460,44 @@ mod tests {
         assert_eq!(hit.uri, "https://x.io/a");
         assert_eq!(hit.spans, vec![(0, 5, 18)]);
         assert!(t.link_at(0, 0).is_none(), "the CJK cell is not a link");
+    }
+
+    #[test]
+    fn links_and_names_in_any_script_are_whole() {
+        // `…/wiki/Türkiye` opened `…/wiki/T`, and `./Belgeler/ödev.pdf` was
+        // labelled `./Belgeler/`.
+        let mut t = Terminal::new(60, 8);
+        t.feed("bkz. https://tr.wikipedia.org/wiki/İğdır_(şehir), sonra\r\n".as_bytes());
+        t.feed("src/çeviri/başlık.rs:12:3: uyarı\r\n./Belgeler/ödev.pdf\r\n".as_bytes());
+        let hit = t.link_at(0, 6).unwrap();
+        assert_eq!(hit.uri, "https://tr.wikipedia.org/wiki/İğdır_(şehir)");
+        assert_eq!(hit.spans, vec![(0, 5, 47)]);
+        assert_eq!(t.link_at(0, 38).unwrap(), hit, "hovered on the ğ too");
+        assert_eq!(t.path_at(1, 6).unwrap().uri, "src/çeviri/başlık.rs:12:3");
+        let texts: Vec<String> = t.hint_tokens().into_iter().map(|h| h.text).collect();
+        assert_eq!(texts, [hit.uri.as_str(), "src/çeviri/başlık.rs:12:3", "./Belgeler/ödev.pdf"]);
+
+        // Wide letters: two cells each, both underlined, one char in the text;
+        // one that wraps leaves a blank cell behind, which is no part of it.
+        let mut t = Terminal::new(31, 6);
+        t.feed("https://ja.wikipedia.org/wiki/日本/x。次\r\n./文書/報告.pdf".as_bytes());
+        let hit = t.link_at(0, 3).unwrap();
+        assert_eq!(hit.uri, "https://ja.wikipedia.org/wiki/日本/x");
+        assert_eq!(hit.spans, vec![(0, 0, 30), (1, 0, 5)]);
+        assert_eq!(t.link_at(1, 1), Some(hit), "hovered on the second half of 日");
+        assert!(t.link_at(1, 6).is_none() && t.link_at(1, 8).is_none(), "the sentence goes on");
+        let hints = t.hint_tokens();
+        assert_eq!(hints[1].text, "./文書/報告.pdf");
+        assert_eq!(hints[1].spans, vec![(2, 0, 14)]);
+        assert_eq!(t.hint_chip_cell(&hints[1]), Some((2, 0)));
+
+        // A letter and its mark in one cell, as macOS spells file names.
+        let mut t = Terminal::new(60, 3);
+        t.feed("https://x.io/Tu\u{308}rkiye ./o\u{308}dev.pdf\u{202E}".as_bytes());
+        assert_eq!(t.link_at(0, 2).unwrap().uri, "https://x.io/Tu\u{308}rkiye");
+        let hints = t.hint_tokens();
+        assert_eq!(hints[1].text, "./o\u{308}dev.pdf", "but no invisible one");
+        assert!(t.hint_chip_cell(&hints[0]).is_some());
     }
 
     #[test]

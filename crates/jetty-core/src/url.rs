@@ -1,9 +1,11 @@
 //! Plain-text URL detection over an unwrapped (logical) grid line.
 //!
 //! Pure and dependency-free: [`find_url_at`] operates on a `&[char]` slice
-//! (one char per grid cell, wide-char spacers already blanked to `' '`) so it
-//! is unit-testable without a terminal and adds zero deps (the `regex` crate
+//! (one char per grid cell, a wide char's second cell being [`WIDE_SPACER`]) so
+//! it is unit-testable without a terminal and adds zero deps (the `regex` crate
 //! is deliberately NOT in the tree).
+
+use crate::WIDE_SPACER;
 
 /// Cap on wrapped-row walking (each direction) when assembling the logical
 /// line around the hovered cell. Bounds pathological single-logical-line
@@ -47,6 +49,21 @@ pub(crate) fn in_charset(c: char) -> bool {
         )
 }
 
+/// Whether `c` is a letter or digit of another script than ASCII's, as a name
+/// in a URL's path or on the disk may hold: `Türkiye`, `日本`. Nothing else
+/// beyond ASCII is taken for part of one — a quote, a dash or CJK punctuation
+/// next to it is the sentence's.
+pub(crate) fn foreign_letter(c: char) -> bool {
+    !c.is_ascii() && c.is_alphanumeric()
+}
+
+/// Whether `c` may stand in a URL after its host: RFC 3986's own characters, or
+/// a letter of any script (percent-encoded before the URL is opened). A wide
+/// letter's second cell is stepped over.
+fn in_tail(c: char) -> bool {
+    in_charset(c) || c == WIDE_SPACER || foreign_letter(c)
+}
+
 /// If one of [`SCHEMES`] starts (case-insensitively) at `chars[p..]`, return
 /// its length in chars.
 pub(crate) fn scheme_len_at(chars: &[char], p: usize) -> Option<usize> {
@@ -64,20 +81,21 @@ pub(crate) fn scheme_len_at(chars: &[char], p: usize) -> Option<usize> {
 /// index `idx`, or `None` when the hovered char is not part of one.
 ///
 /// Algorithm: expand the maximal charset window around `idx`; locate the LAST
-/// scheme start at or before `idx` inside it; require at least one charset
-/// char after `://`; trim trailing punctuation (`. , ; : ! ? '`) and
+/// scheme start at or before `idx` inside it; end it where its host stops being
+/// ASCII; require at least one charset char after `://`; trim trailing
+/// punctuation (`. , ; : ! ? '`) and
 /// unbalanced closers (`)` / `]`); finally require `start <= idx < end`.
 pub fn find_url_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
-    if idx >= chars.len() || !in_charset(chars[idx]) {
+    if idx >= chars.len() || !in_tail(chars[idx]) {
         return None;
     }
     // (1) Maximal charset window around idx.
     let mut l = idx;
-    while l > 0 && in_charset(chars[l - 1]) {
+    while l > 0 && in_tail(chars[l - 1]) {
         l -= 1;
     }
     let mut r = idx + 1;
-    while r < chars.len() && in_charset(chars[r]) {
+    while r < chars.len() && in_tail(chars[r]) {
         r += 1;
     }
     // (2) Latest scheme start at or before idx (handles `?u=https://…` tails:
@@ -85,6 +103,17 @@ pub fn find_url_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
     let (start, scheme_len) = (l..=idx)
         .rev()
         .find_map(|p| scheme_len_at(chars, p).map(|n| (p, n)))?;
+    // The host is ASCII. A wide letter right after it is the next word (CJK
+    // writes no space); any other one is part of the name, which then is no
+    // link at all: cut there it was another host (`https://bücher.de` opened
+    // `https://b`), and whole it may only look like the one it seems to be.
+    let mut host = (start + scheme_len..r).take_while(|&k| !matches!(chars[k], '/' | '?' | '#'));
+    if let Some(k) = host.find(|&k| !in_charset(chars[k])) {
+        if chars[k] != WIDE_SPACER && chars.get(k + 1) != Some(&WIDE_SPACER) {
+            return None;
+        }
+        r = k;
+    }
     // (3) At least one charset char after "://" (a bare scheme is not a URL).
     let mut end = r;
     if end <= start + scheme_len {
@@ -114,6 +143,8 @@ pub fn find_url_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' => true,
             ')' => paren_bal > 0, // more ')' than '(' → unbalanced closer
             ']' => brack_bal > 0,
+            // The blank a wide char left at the row's end when it wrapped.
+            WIDE_SPACER => chars[end - 2].is_ascii(),
             _ => false,
         };
         if !strip {
@@ -307,6 +338,51 @@ mod tests {
         assert_eq!(super::scan_urls_from(&cs, e1), None);
         // A line with no scheme at all.
         assert_eq!(super::scan_urls_from(&chars("just some text /a/b"), 0), None);
+    }
+
+    /// `s` as the grid holds it: a wide char takes two cells.
+    fn cells(s: &str) -> Vec<char> {
+        let wide = |c: char| matches!(c, '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}' | '\u{FF00}'..='\u{FF60}');
+        s.chars().flat_map(|c| std::iter::once(c).chain(wide(c).then_some(WIDE_SPACER))).collect()
+    }
+
+    #[test]
+    fn letters_of_any_script_belong_to_the_path_but_not_to_the_host() {
+        let first = |s: &str| {
+            let cs = cells(s);
+            scan_urls_from(&cs, 0).map(|(a, b)| cs[a..b].iter().filter(|&&c| c != WIDE_SPACER).collect::<String>())
+        };
+        let whole = [
+            "https://tr.wikipedia.org/wiki/Türkiye",
+            "https://tr.wikipedia.org/wiki/İstanbul",
+            "http://x.io?q=çğıİöşü#Şişli",
+            "file:///home/burak/Masaüstü/ödev.pdf",
+            "https://ja.wikipedia.org/wiki/日本",
+            "https://ar.wikipedia.org/wiki/تركيا",
+        ];
+        for url in whole {
+            for around in ["{}", "bkz. {} ve", "“{}”", "({}).", "見る{}。次", "｛{}｝", "{}—"] {
+                assert_eq!(first(&around.replace("{}", url)).as_deref(), Some(url), "{around}");
+            }
+        }
+        // The host is ASCII: a CJK sentence goes on right after it, …
+        assert_eq!(first("https://example.com了解更多/x").as_deref(), Some("https://example.com"));
+        assert_eq!(first("https://example.com:8080了解").as_deref(), Some("https://example.com:8080"));
+        // … and a name in another script is no link, rather than one to a part
+        // of it or to whatever it is made to look like.
+        for host in ["https://bücher.de/x", "https://раypal.com/", "https://paypaІ.com", "https://x.io.öz/a"] {
+            assert_eq!(first(host), None, "{host}");
+        }
+        // The blank a wide char leaves when it wraps ends no name, and is no
+        // part of one it follows.
+        let mut wrapped = chars("https://x.io/ab");
+        wrapped.push(WIDE_SPACER);
+        let end = wrapped.len();
+        wrapped.extend(cells("。"));
+        assert_eq!(find_url_at(&wrapped, 0), Some((0, end - 1)));
+        wrapped.truncate(end);
+        wrapped.extend(cells("日c"));
+        assert_eq!(find_url_at(&wrapped, 0), Some((0, wrapped.len())));
     }
 
     #[test]

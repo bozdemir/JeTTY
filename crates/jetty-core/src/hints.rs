@@ -1,7 +1,7 @@
 //! Pure, terminal-free token scanner for HINT MODE (Ctrl+Shift+H).
 //!
-//! [`scan_line`] operates on a `&[char]` slice — one char per grid cell, wide-char
-//! spacers already blanked to `' '`, exactly like [`crate::url`] — so it is
+//! [`scan_line`] operates on a `&[char]` slice — one char per grid cell, a wide
+//! char's second cell being [`WIDE_SPACER`], exactly like [`crate::url`] — so it is
 //! unit-testable without a [`crate::Terminal`] and adds zero deps (the `regex`
 //! crate is deliberately NOT in the tree). It finds the non-overlapping, "useful"
 //! tokens a user would want to copy or open with the keyboard: URLs (reusing the
@@ -11,6 +11,9 @@
 //! [`assign_labels`] builds the home-row label alphabet the overlay draws over
 //! each token; [`HintToken`] carries a scanned token's text/kind + its VIEWPORT
 //! spans (filled in by `Terminal::hint_tokens`).
+
+use crate::url::foreign_letter;
+use crate::WIDE_SPACER;
 
 /// What kind of token the scanner matched. Priority order at any start index is
 /// URL → IPv4 → Hash → Path (a URL wins a shared start, then an IP, etc.).
@@ -38,6 +41,8 @@ pub struct HintToken {
     /// `Terminal::hint_chip_cell` looks for the text again.
     pub(crate) at: (i64, usize),
     pub(crate) epoch: u64,
+    /// `text` as the scan read it there, one char per cell.
+    pub(crate) cells: String,
     /// The char in the cell right after the token at the scan (a space past
     /// the buffer): a line still being printed then may have grown the token
     /// since.
@@ -106,7 +111,7 @@ fn match_ipv4(chars: &[char], i: usize, limit: usize) -> Option<usize> {
     // Before: not part of a larger number/word (no digit/dot/alnum to the left).
     if i > 0 {
         let p = chars[i - 1];
-        if p.is_ascii_alphanumeric() || p == '.' {
+        if p.is_alphanumeric() || p == '.' {
             return None;
         }
     }
@@ -147,7 +152,7 @@ fn match_ipv4(chars: &[char], i: usize, limit: usize) -> Option<usize> {
 /// (`8-4-4-4-12` hex digits, either case), whose first group alone would
 /// otherwise pass for a hash. Returns the end, or `None`.
 fn match_hash(chars: &[char], i: usize, limit: usize) -> Option<usize> {
-    if i > 0 && chars[i - 1].is_ascii_alphanumeric() {
+    if i > 0 && chars[i - 1].is_alphanumeric() {
         return None;
     }
     if let Some(e) = match_uuid(chars, i, limit) {
@@ -167,7 +172,7 @@ fn match_hash(chars: &[char], i: usize, limit: usize) -> Option<usize> {
     if !(7..=40).contains(&len) {
         return None;
     }
-    if e < limit && chars[e].is_ascii_alphanumeric() {
+    if e < limit && chars[e].is_alphanumeric() {
         return None;
     }
     // Require at least one a–f so a run of digits is not mislabelled as a hash.
@@ -193,7 +198,7 @@ fn match_uuid(chars: &[char], i: usize, limit: usize) -> Option<usize> {
         }
         pos += len;
     }
-    if pos < limit && chars[pos].is_ascii_alphanumeric() {
+    if pos < limit && chars[pos].is_alphanumeric() {
         return None;
     }
     Some(pos)
@@ -203,8 +208,13 @@ fn match_uuid(chars: &[char], i: usize, limit: usize) -> Option<usize> {
 /// bounds the closing-quote search, run at every opening quote.
 const MAX_QUOTED_PATH: usize = 256;
 
+/// A character of a file name read off the screen: ASCII's path-safe ones and
+/// the letters of any script (`Belgeler/ödev.pdf`), a wide one's second cell
+/// included.
 fn is_path_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '%')
+    c.is_ascii_alphanumeric()
+        || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '%' | WIDE_SPACER)
+        || foreign_letter(c)
 }
 
 /// A conservative file path: a [`match_file`] name that CONTAINS a `/`
@@ -216,16 +226,23 @@ fn match_path(chars: &[char], i: usize, limit: usize) -> Option<usize> {
 }
 
 /// A file name, with or without a directory: a run of path-safe chars with a
-/// name in it (an alphanumeric — `//`, `./` and `../` alone are no path, nor
+/// name in it (a letter or digit — `//`, `./` and `../` alone are no path, nor
 /// is a `//TODO` comment marker), optionally with a trailing `:line[:col]`
 /// (grep/compiler output). Start must be a natural boundary. A path right
 /// after a quote may run to the closing quote, spaces included (Python's
 /// `File "/a b/c.py"`, `ls`'s `'/tmp/a b'`). Returns the end, or `None`.
 fn match_file(chars: &[char], i: usize, limit: usize) -> Option<usize> {
+    if chars.get(i) == Some(&WIDE_SPACER) {
+        return None;
+    }
     if i > 0 {
-        let p = chars[i - 1];
+        // Before a wide char's second cell, that char: CJK punctuation, after
+        // which no space is written, starts a name too.
+        let wide = i > 1 && chars[i - 1] == WIDE_SPACER;
+        let p = chars[i - 1 - usize::from(wide)];
         let ok = p.is_whitespace()
-            || matches!(p, '(' | '[' | '{' | '<' | '"' | '\'' | '=' | ',' | ':');
+            || matches!(p, '(' | '[' | '{' | '<' | '"' | '\'' | '=' | ',' | ':')
+            || (wide && !is_path_char(p));
         if !ok {
             return None;
         }
@@ -255,11 +272,15 @@ fn match_file(chars: &[char], i: usize, limit: usize) -> Option<usize> {
             break;
         }
     }
-    // Trim trailing punctuation that is never part of a path.
-    while e > i && matches!(chars[e - 1], '.' | ',' | ')' | ']' | '}' | '>' | ':' | '\'' | '"') {
+    // Trim trailing punctuation that is never part of a path — and the blank a
+    // wide char left at the row's end when it wrapped.
+    while e > i
+        && (matches!(chars[e - 1], '.' | ',' | ')' | ']' | '}' | '>' | ':' | '\'' | '"')
+            || (chars[e - 1] == WIDE_SPACER && chars[e.max(2) - 2].is_ascii()))
+    {
         e -= 1;
     }
-    if e <= i || !chars[i..e].iter().any(char::is_ascii_alphanumeric) {
+    if e <= i || !chars[i..e].iter().any(|c| c.is_alphanumeric()) {
         return None;
     }
     if comment_marker(&chars[i..e]) {
@@ -289,7 +310,7 @@ fn match_quoted_path(chars: &[char], i: usize, limit: usize, quote: char) -> Opt
     let ok = body.first().is_some_and(|&c| is_path_char(c))
         && body.contains(&' ')
         && body.contains(&'/')
-        && body.iter().any(char::is_ascii_alphanumeric)
+        && body.iter().any(|c| c.is_alphanumeric())
         && body.iter().all(|&c| c == ' ' || is_path_char(c))
         && !comment_marker(body);
     ok.then_some(k)
@@ -336,7 +357,7 @@ pub fn path_at(chars: &[char], idx: usize) -> Option<(usize, usize)> {
 fn looks_like_a_file(name: &[char]) -> bool {
     let text: String = name.iter().collect();
     let (file, line, _) = split_location(&text);
-    (name.len() > 1 && file.contains('/')) || (line.is_some() && file.chars().any(|c| c.is_ascii_alphabetic()))
+    (name.len() > 1 && file.contains('/')) || (line.is_some() && file.chars().any(char::is_alphabetic))
 }
 
 /// `text` as `(path, line, column)`: a trailing `:line[:col]` taken off —
@@ -625,6 +646,28 @@ mod tests {
         assert!(l.iter().all(|s| s.chars().count() == 1));
         // Home-row first.
         assert_eq!(&l[0..4], &["a", "s", "d", "f"]);
+    }
+
+    #[test]
+    fn names_in_any_script_are_whole() {
+        let paths = |s: &str| scan(s).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        assert_eq!(paths("./Belgeler/ödev.pdf"), ["./Belgeler/ödev.pdf"]);
+        assert_eq!(paths("hata: 'İş/şube adı/özet.txt' yok"), ["İş/şube adı/özet.txt"]);
+        assert_eq!(paths("“/tmp/ç” ~/ğ/x"), ["~/ğ/x"], "no name starts right after a quote it does not know");
+        let at = |s: &str, idx| {
+            let c = cs(s);
+            path_at(&c, idx).map(|(a, b)| c[a..b].iter().collect::<String>())
+        };
+        assert_eq!(at("src/çeviri/başlık.rs:12:3: uyarı", 5).as_deref(), Some("src/çeviri/başlık.rs:12:3"));
+        assert_eq!(at("ışık.c:7: hata", 0).as_deref(), Some("ışık.c:7"));
+        assert_eq!(at("süre 12:30", 7), None, "a time");
+        // A wide letter's second cell belongs to it; after CJK punctuation a
+        // name starts without a space.
+        let cell = |s: &str| s.replace('*', "\0");
+        assert_eq!(at(&cell("./文*書*/a.txt。*x"), 3), Some(cell("./文*書*/a.txt")));
+        assert_eq!(at(&cell("修*改*：*src/a.rs"), 7).as_deref(), Some("src/a.rs"));
+        // Part of a word is no hash.
+        assert_eq!(paths("éabcdef1 abcdef1é abcdef1"), ["abcdef1"]);
     }
 
     #[test]
