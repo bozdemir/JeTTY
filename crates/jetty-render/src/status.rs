@@ -93,7 +93,7 @@ mod tests {
         jetty_core::Theme::by_name("catppuccin_mocha")
     }
 
-    const PERF: &str = "⚡ 1.4 ms · 60 fps · 2% CPU · 0.1 MB/s";
+    const PERF: &str = "⚡ 1.4 ms · 2% CPU · 0 MB/s";
     const HINT: &str = "Hold Shift while dragging to select text";
 
     #[test]

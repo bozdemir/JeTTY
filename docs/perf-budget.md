@@ -93,7 +93,7 @@ Konsole 23.08.5, GNOME Terminal / VTE 0.76.
 | **Pipeline compute** (`pipeline_1byte_cpu`: feed 1 byte → snapshot, CPU only) — **NOT input latency** | n/a | informational | p50 **~0.035 ms** at 199×57 (2026-10-09; was ~0.075). Excludes PTY write + shell-echo round-trip + reader-thread wake + winit + compositor/display | — informational proxy |
 | **Cold start** (process exec → first frame) | foot ~40–60 ms; alacritty ~100–300 ms | < **150 ms**; stretch < 80 ms | `gpu_init` **~20 ms** quiet machine (2026-10-09, startup Vulkan driver filter; every installed driver: ~74 ms) — adapter+device only, a *subcomponent*; `text_init` warm ~24–36 ms, of which only the font-DB scan overlaps on a worker thread — the text layers (atlas, pipelines, font loads) are built on the UI thread before the first frame (`jetty-bench` prints the split). End-to-end **exec→first-frame instrumented** (`JETTY_PERF_LOG=1`, `/proc`-based on Linux, incl. pre-`main`) | ✅ subcomponent meets; end-to-end instrumented (read live) |
 | **Input latency** (keypress → glyph) | foot ≈ 1 frame; the latency leader | ≤ **1 frame** added (< 5 ms beyond display) | **instrumented** (`JETTY_PERF_LOG=1`): app-side `keypress→frame-ready` (no vsync) + `keypress→pre-present` (vsync-throttled), quiescent-prompt, percentiles + refresh rate. Not the bench proxy above | ✅ instrumented (read live) |
-| **Idle RSS** | alacritty ~30–50 MB; foot lower | < **80 MB** | **instrumented** (`JETTY_PERF_LOG=1` → `idle RSS … MB`, via `sysinfo`; RSS incl. shared pages, not PSS). The startup driver filter keeps ~90 MB of unused Vulkan drivers out of it on a hybrid laptop (`jetty-bench` right after the GPU block: 106 → 15 MiB) | ✅ instrumented (read live) |
+| **Idle RSS** | alacritty ~30–50 MB; foot lower | < **80 MB** | **instrumented** (`JETTY_PERF_LOG=1` → `idle RSS … MB`, RSS incl. shared pages, not PSS). The startup driver filter keeps ~90 MB of unused Vulkan drivers out of it on a hybrid laptop (`jetty-bench` right after the GPU block: 106 → 15 MiB) | ✅ instrumented (read live) |
 | **Binary size** | — | informational | 20 MB (release build, symbols kept — what the tarball and AppImage ship; 17.6 MB stripped), 2026-10-09 | — |
 
 > **⚠ Throughput correction (v0.17).** Earlier revisions of this file claimed
@@ -398,15 +398,19 @@ allocation counts (rule 7) and the paint chokepoint (rule 3's
 ## Live metrics (in-app HUD)
 
 The bottom status strip carries a live performance HUD (toggle: `show_perf_hud`, on by default).
-It reads `⚡ <ms> ms · <fps> fps · <cpu>% CPU · <mb> MB/s`, computed in
-`jetty-app/src/app.rs::update_perf_hud`:
+It reads `⚡ <ms> ms · <cpu>% CPU · <mb> MB/s` (`jetty-app/src/perf.rs`: `HudLine`,
+`FrameClock`, `CpuMeter`), one line per window. The text changes at most four times
+a second: each new one is shaped, measured and kept in the label cache.
 
-- **frame ms / fps**: exponentially-smoothed wall-clock dt between rendered frames
-  (`ms = ms*0.9 + dt*0.1`); fps = `1000/ms`. Measures the render rate DURING
-  activity and *freezes* when idle, then flips to an honest `⚡ idle · 0% CPU · 0 MB/s`
-  one frame after settling (see "Idle one-shot" below).
-- **CPU%**: `sysinfo` refresh of THIS process only, gated to ≤1 Hz. Reported as a
-  percentage of ONE core (can exceed 100% under multi-thread load) — NOT divided by core count.
+- **frame ms**: what the window's last frame cost the UI thread, from the grid
+  snapshot to the GPU submit, without its wait for the display in the swapchain
+  acquire (the PTY drain before it is the MB/s reading's work). Until 0.32.0 this was
+  the time BETWEEN frames and the fps it implies — JeTTY draws when something changes,
+  so it read `383 ms · 3 fps` after a pause.
+- **CPU%**: CPU time from `getrusage(RUSAGE_SELF)`, the difference between two readings
+  at most once a second (< 1 µs; until 0.32.0 `sysinfo` listed every process of the
+  machine for it, 5 ms on the UI thread). Reported as a percentage of ONE core (can
+  exceed 100% under multi-thread load) — NOT divided by core count.
 - **MB/s**: VT bytes drained from the PTY(s) over ~1 s windows (`vt_bytes` counter
   in `drain_pty`), summed across ALL tabs.
 
@@ -432,7 +436,7 @@ Now instrumented (v0.17 — read live with `JETTY_PERF_LOG=1`, unit-tested in
   quiescent-prompt only, with the display refresh printed. (A high-FPS
   camera/Typometer capture would additionally cover winit-in + scanout, which the
   app-side stamps deliberately exclude — a possible future cross-check.)
-- **Idle RSS**: `idle RSS … MB` sampled once at idle settle via `sysinfo`.
+- **Idle RSS**: `idle RSS … MB` sampled once at idle settle.
 - **Cold start (end-to-end)**: genuine `exec→first-frame` (Linux `/proc`, incl.
   pre-`main`); the one-shot line prints at the first present.
 

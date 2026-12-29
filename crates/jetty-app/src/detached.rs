@@ -435,11 +435,10 @@ pub(crate) struct DetachedWindow {
     /// Backoff after this window's `acquire_frame()` failed (mirrors
     /// `App::acquire_retry`); `None` while frames present normally.
     pub acquire_retry: Option<crate::app::AcquireRetry>,
-    /// Perf HUD state for THIS window (mirrors `App::perf_ms`, `last_frame_at`,
-    /// `perf_idle_at`, `perf_idle_shown`): its strip shows its own smoothed frame
-    /// time and flips to "idle" by its own one-shot repaint.
-    pub perf_ms: f32,
-    pub last_frame_at: Option<std::time::Instant>,
+    /// Perf HUD state for THIS window (mirrors `App::hud`, `perf_idle_at`,
+    /// `perf_idle_shown`): its strip shows what its own last frame cost and
+    /// flips to "idle" by its own one-shot repaint.
+    pub hud: crate::perf::HudLine,
     pub perf_idle_at: Option<std::time::Instant>,
     pub perf_idle_shown: bool,
     /// Flood frame pacing for THIS window (mirrors `App::last_present_at` /
@@ -709,8 +708,7 @@ impl DetachedWindow {
             ime_preedit: None,
             ime_area: None,
             acquire_retry: None,
-            perf_ms: 0.0,
-            last_frame_at: None,
+            hud: Default::default(),
             perf_idle_at: None,
             perf_idle_shown: false,
             last_present_at: None,

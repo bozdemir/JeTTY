@@ -209,11 +209,11 @@ pub struct Config {
     /// Default `true`. Set to `false` to skip the splash entirely.
     #[serde(default = "default_show_welcome")]
     pub show_welcome: bool,
-    /// Show the live performance HUD in the tab bar (frame ms · fps · CPU% ·
-    /// VT MB/s). Default `true`. The HUD never forces a redraw — it updates only
-    /// inside frames already happening for some other reason, so the 0-CPU idle
-    /// path is preserved. Set to `false` to skip it (and the sysinfo sampling)
-    /// entirely.
+    /// Show the live performance HUD in the status strip (what the last frame
+    /// cost in ms · CPU% · VT MB/s). Default `true`. The HUD never forces a
+    /// redraw — it updates only inside frames already happening for some other
+    /// reason, so the 0-CPU idle path is preserved. Set to `false` to skip it
+    /// (and its sampling) entirely.
     #[serde(default = "default_show_perf_hud")]
     pub show_perf_hud: bool,
     // ── Chrome (visuals v2) ───────────────────────────────────────────────────

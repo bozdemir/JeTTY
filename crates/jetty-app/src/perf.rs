@@ -38,9 +38,10 @@
 //!  * **Percentiles** use linear interpolation, so p99 on a small sample is a blend
 //!    of the top ranks — never silently the max. The sample is accumulated across
 //!    the whole session (not a 64-wide window) and `n` is always printed.
-//!  * **RSS** is `sysinfo::Process::memory()` (bytes) — resident set, which includes
-//!    shared pages (RSS, not PSS); the doc notes that for apples-to-apples with
-//!    alacritty/foot.
+//!  * **RSS** is the resident set, which includes shared pages (RSS, not PSS);
+//!    the doc notes that for apples-to-apples with alacritty/foot.
+//!
+//! The live HUD's readings (`HudLine`, `CpuMeter`, `FrameClock`) live here too.
 
 use std::ffi::OsString;
 use std::sync::OnceLock;
@@ -183,19 +184,148 @@ fn linux_exec_to_now_ms() -> Option<f64> {
     }
 }
 
-/// Resident-set size (bytes) of THIS process, or `None` if unavailable.
-///
-/// `sysinfo::Process::memory()` returns the resident set in BYTES on both Linux and
-/// macOS (RSS — it includes shared pages, not PSS), so this is a cfg-free,
-/// no-new-dep, apples-to-apples figure vs alacritty/foot. `refresh_processes`
-/// populates memory by default. Sampled once per session on the idle path, so the
-/// small `System` it builds is not on any hot path.
+/// Resident-set size (bytes) of THIS process, or `None` if unavailable (RSS —
+/// it includes shared pages, not PSS — so an apples-to-apples figure vs
+/// alacritty/foot).
+#[cfg(target_os = "linux")]
 pub fn current_rss_bytes() -> Option<u64> {
-    use sysinfo::{ProcessesToUpdate, System};
-    let pid = sysinfo::get_current_pid().ok()?;
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-    sys.process(pid).map(|p| p.memory())
+    let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf only reads a constant of the running system.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * u64::try_from(page).ok()?)
+}
+
+/// See the Linux one; `proc_pidinfo` is what Activity Monitor's figure is made of.
+#[cfg(target_os = "macos")]
+pub fn current_rss_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: the buffer is a `proc_taskinfo` of exactly `size` bytes, read only
+    // when the kernel says it filled all of it.
+    unsafe {
+        let pid = libc::getpid();
+        let got = libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size);
+        (got == size).then(|| info.assume_init().pti_resident_size)
+    }
+}
+
+/// See the Linux one.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn current_rss_bytes() -> Option<u64> {
+    None
+}
+
+// ── The live HUD ────────────────────────────────────────────────────────────
+
+/// The reading an idle window shows.
+pub const HUD_IDLE_TEXT: &str = "⚡ idle · 0% CPU · 0 MB/s";
+
+/// How long a HUD text stays before a frame may change it. Each new text is
+/// shaped, measured and kept in the label cache; nobody reads one that changes
+/// with every frame.
+const HUD_TEXT_HOLD: Duration = Duration::from_millis(250);
+
+/// CPU time (user + system, every thread) this process has used so far. One
+/// syscall, well under a microsecond, however many processes the machine runs.
+#[cfg(unix)]
+fn process_cpu_time() -> Option<Duration> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage fills the whole struct when it returns 0.
+    let usage = unsafe {
+        (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0).then(|| usage.assume_init())?
+    };
+    let t = |tv: libc::timeval| Duration::new(tv.tv_sec as u64, tv.tv_usec as u32 * 1000);
+    Some(t(usage.ru_utime) + t(usage.ru_stime))
+}
+#[cfg(not(unix))]
+fn process_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// This process's CPU use, as a % of ONE core (it can pass 100), averaged since
+/// the reading before — a new one at most once a second.
+#[derive(Default)]
+pub struct CpuMeter {
+    /// When the last reading was taken, and the CPU time used until then.
+    last: Option<(Instant, Duration)>,
+    percent: f32,
+}
+
+impl CpuMeter {
+    pub fn percent(&mut self, now: Instant) -> f32 {
+        let due = self.last.is_none_or(|(t, _)| now.saturating_duration_since(t) >= Duration::from_secs(1));
+        if let Some(used) = due.then(process_cpu_time).flatten() {
+            self.sample(now, used);
+        }
+        self.percent
+    }
+
+    fn sample(&mut self, now: Instant, used: Duration) {
+        if let Some((t, before)) = self.last.replace((now, used)) {
+            let wall = now.saturating_duration_since(t).as_secs_f32();
+            if wall > 0.0 {
+                self.percent = used.saturating_sub(before).as_secs_f32() / wall * 100.0;
+            }
+        }
+    }
+}
+
+/// Times what a frame costs the UI thread — snapshot, shaping, encoding, submit
+/// — leaving out its wait for the display in the swapchain acquire. Reads no
+/// clock while the HUD is off.
+pub struct FrameClock {
+    start: Option<Instant>,
+    waiting: Option<Instant>,
+    waited: Duration,
+}
+
+impl FrameClock {
+    pub fn start(hud: bool) -> Self {
+        Self { start: hud.then(Instant::now), waiting: None, waited: Duration::ZERO }
+    }
+
+    /// About to acquire the swapchain image.
+    pub fn wait_begins(&mut self) {
+        self.waiting = self.start.map(|_| Instant::now());
+    }
+
+    /// Acquired.
+    pub fn wait_ends(&mut self) {
+        self.waited = self.waiting.take().map_or(Duration::ZERO, |t| t.elapsed());
+    }
+
+    /// The cost in ms up to now (the last submit).
+    pub fn cost_ms(&self) -> Option<f32> {
+        self.start.map(|t| t.elapsed().saturating_sub(self.waited).as_secs_f32() * 1000.0)
+    }
+}
+
+/// One window's live HUD line: what its last frame cost, the process's CPU %
+/// and VT throughput. (The time BETWEEN frames, and the fps it implies, only
+/// says how long the user paused: JeTTY draws when something changes.)
+#[derive(Default)]
+pub struct HudLine {
+    /// `FrameClock::cost_ms` of the last frame; `None` before the first.
+    pub cost_ms: Option<f32>,
+    /// The text on screen, and when it was built.
+    shown: Option<(String, Instant)>,
+}
+
+impl HudLine {
+    /// The text for a frame drawn `now` — the one on screen until it is
+    /// `HUD_TEXT_HOLD` old.
+    pub fn text(&mut self, now: Instant, cpu: f32, mb: f32) -> String {
+        // Nothing measured yet (the window's first frame).
+        let Some(ms) = self.cost_ms else { return HUD_IDLE_TEXT.to_string() };
+        match &self.shown {
+            Some((text, built)) if now.saturating_duration_since(*built) < HUD_TEXT_HOLD => text.clone(),
+            _ => {
+                let text = format!("⚡ {ms:.1} ms · {cpu:.0}% CPU · {mb:.0} MB/s");
+                self.shown = Some((text.clone(), now));
+                text
+            }
+        }
+    }
 }
 
 /// Real-window perf state. A single field on `App` (`self.perf`), built once via
@@ -504,11 +634,72 @@ mod tests {
     fn current_rss_is_plausible_nonzero() {
         let rss = current_rss_bytes().expect("RSS available for the test process");
         assert!(rss > 0, "RSS must be nonzero");
-        // If memory() returned KiB (old sysinfo) or pages this would be implausibly
-        // small; if some other unit, implausibly huge. Bytes for a real process are
-        // comfortably in (64 KiB, 100 GiB).
+        // Pages or KiB would be implausibly small; some other unit, implausibly
+        // huge. Bytes for a real process are comfortably in (64 KiB, 100 GiB).
         assert!(rss > 64 * 1024, "RSS ({rss} B) implausibly small — wrong unit?");
         assert!(rss < 100 * 1024 * 1024 * 1024, "RSS ({rss} B) implausibly large");
+    }
+
+    // ── the HUD ──
+
+    #[test]
+    fn cpu_percent_is_the_time_used_since_the_last_reading() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut m = CpuMeter::default();
+        m.sample(t0, s(5));
+        assert_eq!(m.percent, 0.0, "nothing to compare the first reading with");
+        m.sample(t0 + s(2), s(5) + Duration::from_millis(500));
+        assert_eq!(m.percent, 25.0);
+        // Several threads: a % of ONE core.
+        m.sample(t0 + s(3), s(8) + Duration::from_millis(500));
+        assert_eq!(m.percent, 300.0);
+        // A minute without a frame counts as what it was: idle.
+        m.sample(t0 + s(63), s(8) + Duration::from_millis(560));
+        assert!(m.percent < 0.2, "{}", m.percent);
+    }
+
+    #[test]
+    fn cpu_is_read_at_most_once_a_second_and_really_counts_this_process() {
+        let mut m = CpuMeter::default();
+        let t0 = Instant::now();
+        m.percent(t0);
+        let first = m.last.expect("getrusage works").1;
+        while process_cpu_time().unwrap() < first + Duration::from_millis(30) {
+            std::hint::black_box((0..1000u64).sum::<u64>());
+        }
+        m.percent(t0 + Duration::from_millis(900));
+        assert_eq!(m.last.unwrap().1, first, "inside the second");
+        assert!(m.percent(t0 + Duration::from_secs(1)) >= 3.0, "30 ms of work in 1 s");
+    }
+
+    #[test]
+    fn hud_shows_what_the_last_frame_cost_and_changes_four_times_a_second() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut h = HudLine::default();
+        assert_eq!(h.text(t0, 0.0, 0.0), HUD_IDLE_TEXT, "no frame measured yet");
+        h.cost_ms = Some(1.44);
+        // A pause before a frame says nothing about the frame: no gap, no fps.
+        assert_eq!(h.text(t0 + ms(383), 3.4, 12.6), "⚡ 1.4 ms · 3% CPU · 13 MB/s");
+        h.cost_ms = Some(2.0);
+        assert_eq!(h.text(t0 + ms(400), 9.0, 0.0), "⚡ 1.4 ms · 3% CPU · 13 MB/s", "held");
+        assert_eq!(h.text(t0 + ms(632), 9.0, 0.0), "⚡ 1.4 ms · 3% CPU · 13 MB/s", "held 249 ms");
+        assert_eq!(h.text(t0 + ms(633), 9.0, 0.0), "⚡ 2.0 ms · 9% CPU · 0 MB/s");
+    }
+
+    #[test]
+    fn a_frame_cost_leaves_out_the_wait_for_the_display() {
+        let mut c = FrameClock::start(true);
+        c.wait_begins();
+        std::thread::sleep(Duration::from_millis(40));
+        c.wait_ends();
+        assert!(c.cost_ms().unwrap() < 20.0, "{:?}", c.cost_ms());
+        // With the HUD off no clock is read.
+        let mut off = FrameClock::start(false);
+        off.wait_begins();
+        off.wait_ends();
+        assert!(off.start.is_none() && off.waiting.is_none() && off.cost_ms().is_none());
     }
 
     #[test]

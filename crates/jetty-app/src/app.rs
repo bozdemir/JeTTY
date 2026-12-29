@@ -617,32 +617,6 @@ fn shift_hint_live_in<I: PartialEq>(
 
 /// How long after a window's last ACTIVE frame its perf HUD flips to "idle".
 const PERF_IDLE_AFTER: std::time::Duration = std::time::Duration::from_millis(700);
-/// The reading the one-shot idle repaint paints.
-const PERF_IDLE_TEXT: &str = "⚡ idle · 0% CPU · 0 MB/s";
-
-/// Exponentially smoothed frame time (ms) of ONE window: the dt since its
-/// previous rendered frame. A gap over 1 s (idle) restarts the average instead
-/// of spiking it.
-fn smooth_frame_ms(
-    perf_ms: &mut f32,
-    last_frame_at: &mut Option<std::time::Instant>,
-    now: std::time::Instant,
-) {
-    if let Some(prev) = *last_frame_at {
-        let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-        if dt_ms <= 1000.0 {
-            *perf_ms = if *perf_ms <= 0.0 { dt_ms } else { *perf_ms * 0.9 + dt_ms * 0.1 };
-        }
-    }
-    *last_frame_at = Some(now);
-}
-
-/// The live perf-HUD line: frame ms, the fps it implies, process CPU%, VT MB/s.
-fn perf_hud_text(ms: f32, cpu: f32, mb: f32) -> String {
-    let ms = if ms > 0.0 { ms } else { 0.0 };
-    let fps = if ms > 0.0 { (1000.0 / ms).round().clamp(0.0, 9999.0) as i32 } else { 0 };
-    format!("⚡ {ms:.1} ms · {fps} fps · {cpu:.0}% CPU · {mb:.0} MB/s")
-}
 
 /// What the perf HUD's idle one-shot owes the loop this iteration. After the
 /// last ACTIVE frame the loop wakes ONCE (`perf_idle_at`) to repaint the HUD as
@@ -1788,28 +1762,17 @@ pub struct App {
     /// it back WITHOUT re-reading the config file on every settings change.
     cfg_show_welcome: bool,
 
-    // --- Live performance HUD (tab bar: ⚡ ms · fps · CPU% · VT MB/s) ---
+    // --- Live performance HUD (status strip: ⚡ frame ms · CPU% · VT MB/s) ---
     // CRITICAL: none of these fields ever force or schedule a redraw. They are
     // updated ONLY inside frames already happening for another reason; when the
     // app is idle (ControlFlow::Wait) the HUD simply freezes at its last value.
     /// Whether to build/measure the perf HUD at all (mirrors config.show_perf_hud).
-    /// When false the HUD is never built and sysinfo is never sampled — zero cost.
+    /// When false the HUD is never built and nothing is sampled — zero cost.
     show_perf_hud: bool,
-    /// Wall-clock of the previous rendered frame, for the smoothed frame-ms.
-    /// `None` until the first frame. Updated each render.
-    last_frame_at: Option<std::time::Instant>,
-    /// Exponentially-smoothed frame time in ms (ms = ms*0.9 + dt*0.1). fps is
-    /// derived from this. Reads the render rate DURING activity; freezes when idle.
-    perf_ms: f32,
-    /// sysinfo handle scoped to THIS process's CPU usage only (cheap refresh).
-    perf_sys: sysinfo::System,
-    /// Our own PID, resolved once at startup so per-frame refreshes are O(1).
-    perf_pid: sysinfo::Pid,
-    /// Last time we refreshed CPU% (gated to ≤1 Hz — sysinfo needs ≥~200ms
-    /// between samples for a valid %, and per-frame refresh would be wasteful).
-    last_cpu_at: std::time::Instant,
-    /// Last sampled process CPU%, held between the ≤1 Hz refreshes.
-    perf_cpu: f32,
+    /// The main window's HUD line: what its last frame cost, the text on screen.
+    hud: crate::perf::HudLine,
+    /// The process's CPU% (≤1 Hz), shared by every window's line.
+    cpu_meter: crate::perf::CpuMeter,
     /// Running total of bytes read from the PTY(s), incremented at the drain site.
     vt_bytes: u64,
     /// vt_bytes value at the start of the current ~1s throughput window.
@@ -1820,7 +1783,7 @@ pub struct App {
     perf_mb: f32,
     /// Idle-HUD one-shot: after the last ACTIVE frame, the deadline at which —
     /// if nothing else has drawn — the loop wakes ONCE to repaint the HUD in its
-    /// honest "idle" state (so it doesn't sit frozen on a stale fps/CPU value).
+    /// honest "idle" state (so it doesn't sit frozen on a stale value).
     /// Re-armed on every active frame; `None` until the first frame.
     perf_idle_at: Option<std::time::Instant>,
     /// True once the idle-state HUD has been painted, so we don't repaint it in a
@@ -2618,23 +2581,8 @@ impl App {
             welcome_open: true, // overridden below by config.show_welcome
             cfg_show_welcome: true, // overridden below by config.show_welcome
             show_perf_hud: true, // overridden below by config.show_perf_hud
-            last_frame_at: None,
-            perf_ms: 0.0,
-            // Scope sysinfo to nothing-on-construct; the per-process refresh in
-            // the render path supplies CPU data. new() with an empty RefreshKind
-            // avoids the costly whole-system probe at startup.
-            perf_sys: sysinfo::System::new(),
-            perf_pid: sysinfo::get_current_pid().unwrap_or(sysinfo::Pid::from(0)),
-            // Force the first CPU refresh to run on the first HUD frame. Use
-            // checked_sub: within ~2s of boot the monotonic clock can be < 2s,
-            // and the plain `Instant - Duration` panics on underflow (an app
-            // launched at login on a fast-booting system would crash before the
-            // first window). Falling back to `now` just defers the first refresh
-            // by ≤1s — harmless.
-            last_cpu_at: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(2))
-                .unwrap_or_else(std::time::Instant::now),
-            perf_cpu: 0.0,
+            hud: Default::default(),
+            cpu_meter: Default::default(),
             vt_bytes: 0,
             vt_bytes_at_window_start: 0,
             vt_window_start: std::time::Instant::now(),
@@ -10319,24 +10267,22 @@ impl App {
     /// freezes at its last value.
     ///
     /// Cost discipline:
-    /// - frame ms: one `Instant::now()` diff + exponential smooth (per frame).
-    /// - CPU%: sysinfo refresh of THIS process ONLY, gated to ≤1 Hz (sysinfo needs
-    ///   ≥~200ms between samples for a valid %), so it's nearly free per frame.
+    /// - frame ms: what the last frame cost the UI thread (`perf::FrameClock`).
+    /// - CPU%: one getrusage call, at most once a second (`perf::CpuMeter`).
     /// - VT MB/s: derived from the running `vt_bytes` counter over ~1s windows.
+    /// - the text itself changes at most four times a second (`perf::HudLine`).
     fn update_perf_hud(&mut self) -> Option<String> {
         if !self.show_perf_hud {
             return None;
         }
         let now = std::time::Instant::now();
-        // Frame time: this (main) window's own smoothed dt.
-        smooth_frame_ms(&mut self.perf_ms, &mut self.last_frame_at, now);
-        self.refresh_perf_shared(now);
-        Some(perf_hud_text(self.perf_ms, self.perf_cpu, self.perf_mb))
+        let (cpu, mb) = self.perf_shared(now);
+        Some(self.hud.text(now, cpu, mb))
     }
 
     /// The HUD line for detached window `pos`, mirroring the main window's
-    /// two render modes: an ACTIVE frame shows THIS window's own smoothed frame
-    /// time (plus the shared process CPU% / VT MB/s) and re-arms its one-shot
+    /// two render modes: an ACTIVE frame shows THIS window's own frame cost
+    /// (plus the shared process CPU% / VT MB/s) and re-arms its one-shot
     /// idle repaint; once that deadline passes with no other frame, the single
     /// repaint `about_to_wait` owes it shows the honest "idle" reading. Before,
     /// every detached strip echoed the MAIN window's cached string, which froze
@@ -10349,33 +10295,20 @@ impl App {
         let dw = self.detached.get_mut(pos)?;
         if !dw.perf_idle_shown && dw.perf_idle_at.is_some_and(|d| now >= d) {
             dw.perf_idle_shown = true;
-            return Some(PERF_IDLE_TEXT.to_string());
+            return Some(crate::perf::HUD_IDLE_TEXT.to_string());
         }
-        smooth_frame_ms(&mut dw.perf_ms, &mut dw.last_frame_at, now);
         dw.perf_idle_at = Some(now + PERF_IDLE_AFTER);
         dw.perf_idle_shown = false;
-        let ms = dw.perf_ms;
-        self.refresh_perf_shared(now);
-        Some(perf_hud_text(ms, self.perf_cpu, self.perf_mb))
+        let (cpu, mb) = self.perf_shared(now);
+        self.detached.get_mut(pos).map(|dw| dw.hud.text(now, cpu, mb))
     }
 
-    /// Refresh the HUD's PROCESS-WIDE readings — CPU% of this process and VT
-    /// throughput — whichever window is rendering, so a detached window's strip
-    /// stays live while the main window is hidden. Both are self-throttled.
-    fn refresh_perf_shared(&mut self, now: std::time::Instant) {
-        // CPU%: refresh only this process, at most once per second.
-        if now.duration_since(self.last_cpu_at) >= std::time::Duration::from_secs(1) {
-            self.last_cpu_at = now;
-            self.perf_sys.refresh_processes(
-                sysinfo::ProcessesToUpdate::Some(&[self.perf_pid]),
-                true,
-            );
-            if let Some(proc_) = self.perf_sys.process(self.perf_pid) {
-                // sysinfo reports CPU as a % of ONE core (can exceed 100). Keep as-is.
-                self.perf_cpu = proc_.cpu_usage();
-            }
-        }
-
+    /// The HUD's PROCESS-WIDE readings — CPU% of this process and VT throughput
+    /// in MB/s — refreshed by whichever window is rendering, so a detached
+    /// window's strip stays live while the main window is hidden. Both are
+    /// self-throttled.
+    fn perf_shared(&mut self, now: std::time::Instant) -> (f32, f32) {
+        let cpu = self.cpu_meter.percent(now);
         // VT throughput: bytes/s over the current ~1s window → MB/s.
         let win = now.duration_since(self.vt_window_start).as_secs_f32();
         if win >= 1.0 {
@@ -10384,6 +10317,7 @@ impl App {
             self.vt_window_start = now;
             self.vt_bytes_at_window_start = self.vt_bytes;
         }
+        (cpu, self.perf_mb)
     }
 
     /// Close every tab index in `exited` (descending so earlier indices stay
@@ -13474,6 +13408,8 @@ impl App {
             .shows_thumb(dw.tab.terminal.scroll_offset() > 0, dw.dragging_scrollbar, dw.scrollbar_hover)
             .then(|| dw.scrollbar_track(self.ui_font_logical, self.show_perf_hud));
 
+        // The HUD's frame cost: from here to the submit (the main window's).
+        let mut frame_clock = crate::perf::FrameClock::start(self.show_perf_hud);
         // Snapshot + theme + chrome inputs are read before the mutable
         // gpu/text/quad borrow below (same pattern as the main RedrawRequested).
         let snap = dw.tab.terminal.snapshot();
@@ -13521,7 +13457,7 @@ impl App {
         } else {
             Vec::new()
         };
-        // THIS window's own HUD line (its frame time, its idle one-shot; the
+        // THIS window's own HUD line (its frame cost, its idle one-shot; the
         // process CPU% / VT MB/s are shared). Never wakes anything by itself.
         let perf_label = self.detached_perf_label(pos);
         // Shift+drag hint toast — the shared timer is tagged with the window
@@ -13691,6 +13627,7 @@ impl App {
         let image_layer = &mut dw.image_layer;
         let backdrop_slot = &mut dw.backdrop;
 
+        frame_clock.wait_begins();
         let Some((frame, view)) = gpu.acquire_frame() else {
             // Acquire failed: this frame's damage was not shown. Start the
             // bounded retry schedule (`about_to_wait` issues + advances it) —
@@ -13701,6 +13638,7 @@ impl App {
             }
             return;
         };
+        frame_clock.wait_ends();
         let width = gpu.config.width;
         let height = gpu.config.height;
         // Scene target: the offscreen when CRT is on, else the surface directly
@@ -14067,6 +14005,7 @@ impl App {
             );
             crt.apply(&gpu.device, &gpu.queue, &view, crt_src, &params);
         }
+        dw.hud.cost_ms = frame_clock.cost_ms();
         frame.present();
         // The swapchain is healthy again: drop any retry schedule.
         dw.acquire_retry = None;
@@ -15131,8 +15070,7 @@ impl ApplicationHandler<AppEvent> for App {
         };
         // Idle RSS (JETTY_PERF_LOG only): sampled ONCE, the first time the loop
         // settles to a true `Wait` after the prompt is up (≥750ms since exec, so the
-        // shell has drawn its prompt). Reuses the HUD's sysinfo handle; latches, so
-        // it costs one syscall for the whole session and nothing thereafter. Zero
+        // shell has drawn its prompt). Latches, so it is read once a session. Zero
         // cost when off (guarded by `perf.on`). RSS includes shared pages (not PSS).
         if self.perf.on
             && !self.perf.idle_rss_logged
@@ -15145,7 +15083,7 @@ impl ApplicationHandler<AppEvent> for App {
             self.perf.idle_rss_logged = true;
             if let Some(bytes) = crate::perf::current_rss_bytes() {
                 eprintln!(
-                    "jetty-perf: idle RSS {:.1} MB (resident set incl. shared pages, not PSS; via sysinfo)",
+                    "jetty-perf: idle RSS {:.1} MB (resident set incl. shared pages, not PSS)",
                     bytes as f64 / (1024.0 * 1024.0)
                 );
             }
@@ -17606,6 +17544,9 @@ impl ApplicationHandler<AppEvent> for App {
                 // index-aligned with tabs_meta, and the bar's look + pointer.
                 let tab_deco: Vec<jetty_render::TabDeco> = self.tabs.iter().map(|t| t.meta.deco()).collect();
                 let bar_opts = self.tab_bar_opts(self.tab_hover);
+                // The HUD's frame cost starts here: the drain above is the
+                // parser's work (the MB/s reading), not the frame's.
+                let mut frame_clock = crate::perf::FrameClock::start(self.show_perf_hud);
                 // Snapshot the ACTIVE tab and build the tab bar (immutable reads
                 // gathered before borrowing the render stack mutably).
                 let snap = self.active_tab().terminal.snapshot();
@@ -17643,12 +17584,12 @@ impl ApplicationHandler<AppEvent> for App {
                 self.tabs_meta();
                 let tabs_meta = std::mem::take(&mut self.cached_tabs_meta);
                 // Live perf HUD. Two render modes:
-                //  • ACTIVE frame  → recompute live metrics (frame ms / CPU% / MB/s)
+                //  • ACTIVE frame  → the live line (last frame's cost / CPU% / MB/s),
                 //    and (re)arm the idle-repaint deadline. Runs inside a frame
                 //    already in progress; it never itself requests a redraw.
                 //  • IDLE frame    → when the deadline has elapsed with no other
                 //    activity, paint the HUD as an honest "idle" instead of leaving
-                //    a frozen, misleading fps/CPU on screen. about_to_wait scheduled
+                //    a frozen, misleading reading on screen. about_to_wait scheduled
                 //    exactly ONE such repaint, so idle still settles at ~0 CPU.
                 let render_idle_hud = self.show_perf_hud
                     && !self.perf_idle_shown
@@ -17657,7 +17598,7 @@ impl ApplicationHandler<AppEvent> for App {
                         .is_some_and(|d| std::time::Instant::now() >= d);
                 let perf_string = if render_idle_hud {
                     self.perf_idle_shown = true;
-                    Some(PERF_IDLE_TEXT.to_string())
+                    Some(crate::perf::HUD_IDLE_TEXT.to_string())
                 } else {
                     let s = self.update_perf_hud();
                     if self.show_perf_hud {
@@ -18100,7 +18041,9 @@ impl ApplicationHandler<AppEvent> for App {
                 } else {
                     None
                 };
+                frame_clock.wait_begins();
                 if let Some((frame, view)) = gpu.acquire_frame() {
+                    frame_clock.wait_ends();
                     // Tier-B routing: when a Liquid/Focus effect is ACTIVELY
                     // summoning (t in [0,1)) AND the offscreen texture exists,
                     // render the whole scene into the offscreen view; the effect
@@ -18907,6 +18850,7 @@ impl ApplicationHandler<AppEvent> for App {
                     } else {
                         None
                     };
+                    self.hud.cost_ms = frame_clock.cost_ms();
                     frame.present();
                     // The swapchain is healthy again: drop any retry schedule.
                     self.acquire_retry = None;
@@ -23452,8 +23396,8 @@ mod drain_pass_tests {
 #[cfg(test)]
 mod window_parity_tests {
     use super::{
-        detach_logical_size, gpu_rebuild_backoff, gpu_recovery_due, pace_paint, perf_hud_text, refresh_interval,
-        settings_drag_end, settings_fullscreen_exit, settings_grown_size, smooth_frame_ms, CtlDrag, FullscreenExit,
+        detach_logical_size, gpu_rebuild_backoff, gpu_recovery_due, pace_paint, refresh_interval,
+        settings_drag_end, settings_fullscreen_exit, settings_grown_size, CtlDrag, FullscreenExit,
         PaintPacing,
     };
     use std::time::{Duration, Instant};
@@ -23656,30 +23600,5 @@ mod window_parity_tests {
         // Requested from a windowed detached window: nobody is touched, even
         // with the main window fullscreen.
         assert_eq!(settings_fullscreen_exit(true, Some((1, false))), FullscreenExit::None);
-    }
-
-    #[test]
-    fn frame_time_is_smoothed_per_window_and_restarts_after_idle() {
-        let t0 = Instant::now();
-        let (mut ms, mut last) = (0.0f32, None);
-        smooth_frame_ms(&mut ms, &mut last, t0);
-        assert_eq!(ms, 0.0, "the first frame has no previous one");
-        smooth_frame_ms(&mut ms, &mut last, t0 + Duration::from_millis(16));
-        assert!((ms - 16.0).abs() < 0.5, "seeded with the first dt, got {ms}");
-        smooth_frame_ms(&mut ms, &mut last, t0 + Duration::from_millis(48));
-        assert!((ms - 17.6).abs() < 0.5, "0.9·16 + 0.1·32, got {ms}");
-        // A 5 s idle gap neither spikes nor resets the mean…
-        smooth_frame_ms(&mut ms, &mut last, t0 + Duration::from_millis(5048));
-        assert!((ms - 17.6).abs() < 0.5, "an idle gap must not spike it, got {ms}");
-        // …but the next frame measures from the end of the gap.
-        smooth_frame_ms(&mut ms, &mut last, t0 + Duration::from_millis(5064));
-        assert!((ms - 17.4).abs() < 0.5, "got {ms}");
-    }
-
-    #[test]
-    fn hud_text_reports_fps_from_frame_time() {
-        assert_eq!(perf_hud_text(16.0, 3.4, 12.6), "⚡ 16.0 ms · 63 fps · 3% CPU · 13 MB/s");
-        assert_eq!(perf_hud_text(0.0, 0.0, 0.0), "⚡ 0.0 ms · 0 fps · 0% CPU · 0 MB/s");
-        assert_eq!(perf_hud_text(-1.0, 0.0, 0.0), "⚡ 0.0 ms · 0 fps · 0% CPU · 0 MB/s");
     }
 }
