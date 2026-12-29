@@ -1884,6 +1884,9 @@ pub struct App {
     /// detached windows on the shared device lose it too). Read ONCE at
     /// construction; off, it is one false branch per summon.
     debug_lose_gpu: bool,
+    /// The same with `JETTY_DEBUG_LOSE_GPU=hide`: every hide loses it, under the
+    /// detached and Settings windows that stay on screen.
+    debug_lose_gpu_on_hide: bool,
     /// Test hook (`JETTY_DEBUG_LOSE_SURFACE=1`): every summon drops only the main
     /// window's surface, as a surface lost for good does, so its recreation by
     /// the next frame (`GpuContext::acquire_frame`) can be driven live.
@@ -2663,7 +2666,8 @@ impl App {
             perf: crate::perf::Perf::from_env(),
             frame_log: std::env::var_os("JETTY_FRAME_LOG").is_some(),
             frames_presented: 0,
-            debug_lose_gpu: std::env::var_os("JETTY_DEBUG_LOSE_GPU").is_some(),
+            debug_lose_gpu: std::env::var_os("JETTY_DEBUG_LOSE_GPU").is_some_and(|v| v != "hide"),
+            debug_lose_gpu_on_hide: std::env::var_os("JETTY_DEBUG_LOSE_GPU").is_some_and(|v| v == "hide"),
             debug_lose_surface: std::env::var_os("JETTY_DEBUG_LOSE_SURFACE").is_some(),
             ov: Overlays::default(),
             confirm_close: None,
@@ -5145,7 +5149,7 @@ impl App {
         // window. On GPU/window init failure the constructor hands the tab back
         // intact: re-insert it where it came from, restore the active index, and
         // abort the detach — never panic (which would SIGKILL every shell).
-        let gpu_shared = self.gpu.as_ref().map(|g| g.shared());
+        let gpu_shared = self.live_gpu();
         let mut dw = match crate::detached::DetachedWindow::new(
             event_loop,
             tab,
@@ -10830,6 +10834,12 @@ impl App {
         self.reflow_deferred_by_hide = deferred;
         // Wayland: the hidden window is closed, not kept.
         self.park_main_window(was_fullscreen);
+        // Test hook (`debug_lose_gpu_on_hide`): the device goes while hidden.
+        if self.debug_lose_gpu_on_hide {
+            if let Some(g) = &self.gpu {
+                g.debug_lose_device();
+            }
+        }
     }
 
     /// Drop every paint owed to the main window that only makes sense while it
@@ -11378,7 +11388,7 @@ impl App {
     fn build_settings_stack(&mut self, window: &Arc<Window>) {
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let shared = self.gpu.as_ref().map(|g| g.shared());
+        let shared = self.live_gpu();
         // After a loss: the lost surface still holds the window's swapchain —
         // release it before the new one is made (`GpuContext::release_surface`).
         if let Some(lost) = self.settings_gpu.as_mut() {
@@ -11432,52 +11442,77 @@ impl App {
     /// after `gpu_rebuild_backoff`, as a single `WaitUntil` wake — never a spin.
     /// Returns whether a rebuild was attempted (the caller repaints).
     fn recover_lost_gpu(&mut self, now: std::time::Instant) -> bool {
-        // A main window a Wayland hide closed is rebuilt by its next summon
-        // (`unpark_main_window`), not retried for while hidden.
-        let main_lost = self.window.is_some() && self.gpu.as_ref().is_some_and(|g| g.is_lost());
-        let detached_lost = self.detached.iter().any(|d| d.gpu.is_lost());
-        let settings_lost = self.settings_gpu.as_ref().is_some_and(|g| g.is_lost());
-        if !gpu_recovery_due(main_lost || detached_lost || settings_lost, self.gpu_rebuild_retry_at, now) {
+        if !gpu_recovery_due(self.gpu_lost(), self.gpu_rebuild_retry_at, now) {
             return false;
         }
-        let mut ok = true;
-        if main_lost {
-            ok &= self.rebuild_main_gpu();
+        if self.main_gpu_lost() {
+            self.rebuild_main_gpu();
         }
         // Everything else re-surfaces on the (possibly new) main device — and
         // waits while the main window's is still down, instead of taking a
         // private device each (~70–90 ms apiece, kept after the main one
-        // returns).
-        let main_down = self.gpu.as_ref().is_some_and(|g| g.is_lost());
-        let shared = self.gpu.as_ref().filter(|g| !g.is_lost()).map(|g| g.shared());
-        let (font_logical, ui_font_logical) = (self.font_logical, self.ui_font_logical);
-        for dw in &mut self.detached {
-            if dw.gpu.is_lost() && !main_down {
-                ok &= dw.rebuild_gpu(
+        // returns). With the main window closed there is nothing to wait for:
+        // the first window takes a fresh device, and the others — then the next
+        // summon — share it.
+        if !self.main_gpu_lost() {
+            let mut shared = self.live_gpu();
+            let (font_logical, ui_font_logical) = (self.font_logical, self.ui_font_logical);
+            for dw in self.detached.iter_mut().filter(|dw| dw.gpu.is_lost()) {
+                let rebuilt = dw.rebuild_gpu(
                     shared.as_ref(),
                     font_logical,
                     ui_font_logical,
                     &self.font_family,
                     &self.ui_font_family,
                 );
+                if rebuilt && shared.is_none() {
+                    shared = Some(dw.gpu.shared());
+                }
+            }
+            if self.settings_gpu.as_ref().is_some_and(|g| g.is_lost()) {
+                if let Some(win) = self.settings_window.clone() {
+                    self.build_settings_stack(&win);
+                    self.settings_acquire_retry = None;
+                }
             }
         }
         // Rebuilt grid layers start at the defaults: re-apply the glyph options.
         self.apply_glyph_options();
-        if settings_lost && !main_down {
-            if let Some(win) = self.settings_window.clone() {
-                self.build_settings_stack(&win);
-                self.settings_acquire_retry = None;
-                ok &= self.settings_gpu.as_ref().is_some_and(|g| !g.is_lost());
-            }
-        }
+        // Judged by what is still lost: "nothing failed" also held when nothing
+        // was tried, and without a retry time this ran on every loop iteration.
+        let ok = !self.gpu_lost();
         self.gpu_rebuild_failures = if ok { 0 } else { self.gpu_rebuild_failures.saturating_add(1) };
         self.gpu_rebuild_retry_at = (!ok).then(|| now + gpu_rebuild_backoff(self.gpu_rebuild_failures));
         self.mark_dirty_all();
         true
     }
 
-    /// Rebuild the MAIN window's whole GPU stack on a fresh device (see
+    /// Whether the main window's device is lost — never one a Wayland hide
+    /// closed: its next summon rebuilds it (`unpark_main_window`), nothing
+    /// retries for it meanwhile.
+    fn main_gpu_lost(&self) -> bool {
+        self.window.is_some() && self.gpu.as_ref().is_some_and(|g| g.is_lost())
+    }
+
+    /// Whether any open window's device is lost (`recover_lost_gpu`).
+    fn gpu_lost(&self) -> bool {
+        self.main_gpu_lost()
+            || self.detached.iter().any(|d| d.gpu.is_lost())
+            || self.settings_gpu.as_ref().is_some_and(|g| g.is_lost())
+    }
+
+    /// The device a new or rebuilt window shares: the main one, or — lost while
+    /// a hide had the main window closed — another window's, rebuilt since.
+    fn live_gpu(&self) -> Option<Arc<jetty_render::GpuShared>> {
+        self.gpu
+            .iter()
+            .chain(self.detached.iter().map(|d| &d.gpu))
+            .chain(&self.settings_gpu)
+            .find(|g| !g.is_lost())
+            .map(|g| g.shared())
+    }
+
+    /// Rebuild the MAIN window's whole GPU stack on a live device (see
     /// `recover_lost_gpu`): the same layers `resumed` builds, at the current font
     /// sizes/families, fonts from the already-loaded font database (no rescan).
     /// Tabs, grids and every UI state are untouched. `false` (keeping the lost
@@ -11491,7 +11526,10 @@ impl App {
         if let Some(lost) = self.gpu.as_mut() {
             lost.release_surface();
         }
-        let Some(gpu) = GpuContext::new(window, size.width, size.height) else { return false };
+        let shared = self.live_gpu();
+        let Some(gpu) = GpuContext::new_sharing(shared.as_ref(), window, size.width, size.height) else {
+            return false;
+        };
         let font_db = || self.text.as_ref().map_or_else(TextLayer::build_font_system, |t| t.clone_font_system());
         let (grid_fonts, chrome_fonts) = (font_db(), font_db());
         let mut text = TextLayer::for_gpu(&gpu, self.font_logical * scale, &self.font_family, grid_fonts);
