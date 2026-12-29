@@ -20802,7 +20802,30 @@ fn keep_on_monitor(pos: (i32, i32), size: (u32, u32), monitors: &[MonitorRect]) 
     Some(crate::detached::clamp_pos(pos.0, pos.1, size.0, size.1, (mon_pos.0, mon_pos.1, mon_size.0, mon_size.1)))
 }
 
-/// [`keep_on_monitor`] over `win`'s connected monitors — or over `on` alone,
+/// [`keep_on_monitor`] for a window at `scale` among monitors at scales of their
+/// own, compared in the one unit space the desktop shares
+/// (`detached::desktop_unit_scale`). On macOS winit gives each rectangle in
+/// points times that monitor's OWN scale: a Retina screen of 1512 points spans
+/// 0..3024 there, over the 1× monitor that starts at 1512, and a window near
+/// that one's right edge was pulled back onto the "Retina" one with every F9.
+fn keep_on_scaled_monitor(
+    pos: (i32, i32),
+    size: (u32, u32),
+    scale: f64,
+    monitors: &[(MonitorRect, f64)],
+    macos: bool,
+) -> Option<(i32, i32)> {
+    let unit = |s: f64| crate::detached::desktop_unit_scale(s, macos);
+    let at = |v: (i32, i32), u: f64| ((f64::from(v.0) / u).round() as i32, (f64::from(v.1) / u).round() as i32);
+    let of = |v: (u32, u32), u: f64| ((f64::from(v.0) / u).round() as u32, (f64::from(v.1) / u).round() as u32);
+    let monitors: Vec<MonitorRect> = monitors.iter().map(|&((p, s), m)| (at(p, unit(m)), of(s, unit(m)))).collect();
+    let u = unit(scale);
+    let kept = keep_on_monitor(at(pos, u), of(size, u), &monitors)?;
+    // Not moved: the spot to the pixel, whatever the rounding.
+    Some(if kept == at(pos, u) { pos } else { at(kept, 1.0 / u) })
+}
+
+/// [`keep_on_scaled_monitor`] over `win`'s connected monitors — or over `on` alone,
 /// the one a summon picked (`summon_monitor = "pointer"`): a spot on any
 /// other monitor is then no spot to come back to.
 fn spot_on_monitor(
@@ -20811,12 +20834,15 @@ fn spot_on_monitor(
     size: winit::dpi::PhysicalSize<u32>,
     on: Option<&winit::monitor::MonitorHandle>,
 ) -> Option<winit::dpi::PhysicalPosition<i32>> {
-    let rect = |m: &winit::monitor::MonitorHandle| ((m.position().x, m.position().y), (m.size().width, m.size().height));
-    let monitors: Vec<MonitorRect> = match on {
+    let rect = |m: &winit::monitor::MonitorHandle| {
+        (((m.position().x, m.position().y), (m.size().width, m.size().height)), m.scale_factor())
+    };
+    let monitors: Vec<(MonitorRect, f64)> = match on {
         Some(m) => vec![rect(m)],
         None => win.available_monitors().map(|m| rect(&m)).collect(),
     };
-    keep_on_monitor((pos.x, pos.y), (size.width, size.height), &monitors)
+    let macos = cfg!(target_os = "macos");
+    keep_on_scaled_monitor((pos.x, pos.y), (size.width, size.height), win.scale_factor(), &monitors, macos)
         .map(|(x, y)| winit::dpi::PhysicalPosition::new(x, y))
 }
 
@@ -23123,6 +23149,24 @@ mod fullscreen_helper_tests {
         let left = [((-1920, 0), (1920u32, 1080u32)), ((0, 0), (1920, 1080))];
         assert_eq!(keep_on_monitor((-300, 900), (1000, 640), &left), Some((-1000, 440)));
         // The monitor holding the spot was unplugged (F32): no spot — centre.
+    #[test]
+    fn a_spot_on_a_macos_monitor_of_another_dpi_stays_there() {
+        use super::keep_on_scaled_monitor;
+        // A 1512×982-point Retina MacBook and a 1× 1920×1080 monitor to its
+        // right, as winit gives them: points times each one's own scale.
+        let screens = [(((0, 0), (3024u32, 1964u32)), 2.0), (((1512, 0), (1920, 1080)), 1.0)];
+        // Near the right edge of the external one: compared as they are, the
+        // spot fell into the Retina rect and the window was pulled to its edge.
+        assert_eq!(keep_on_scaled_monitor((2400, 200), (1000, 640), 1.0, &screens, true), Some((2400, 200)));
+        assert_eq!(keep_on_scaled_monitor((2900, 200), (1000, 640), 1.0, &screens, true), Some((2432, 200)));
+        // On the Retina screen the window's pixels are half points, kept as is.
+        assert_eq!(keep_on_scaled_monitor((301, 201), (2000, 1280), 2.0, &screens, true), Some((301, 201)));
+        assert_eq!(keep_on_scaled_monitor((1600, 200), (2000, 1280), 2.0, &screens, true), Some((1024, 200)));
+        // X11's monitors share the root window's pixels, whatever their scales.
+        let x11 = [(((0, 0), (3840u32, 2160u32)), 2.0), (((3840, 0), (1920, 1080)), 1.0)];
+        assert_eq!(keep_on_scaled_monitor((4000, 100), (1000, 640), 1.0, &x11, false), Some((4000, 100)));
+    }
+
         assert_eq!(keep_on_monitor((2900, 500), (1000, 640), &[((0, 0), (1920, 1080))]), None);
         assert_eq!(keep_on_monitor((10, 10), (1000, 640), &[]), None);
     }

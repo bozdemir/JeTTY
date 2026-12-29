@@ -225,11 +225,25 @@ pub fn monitor_for_window(win: &Window) -> Option<MonitorHandle> {
     let last_pos = win.outer_position().ok().map(|a| (a.x, a.y));
     pick_monitor(win.current_monitor(), &available, |m| {
         last_pos.is_some_and(|a| {
-            let p = m.position();
-            let s = m.size();
-            pos_in_monitor_rect(a, (p.x, p.y), (s.width, s.height))
+            let (p, s) = (m.position(), m.size());
+            let rect = (p.x, p.y, s.width, s.height);
+            window_on_monitor(a, win.scale_factor(), rect, m.scale_factor(), cfg!(target_os = "macos"))
         })
     })
+}
+
+/// [`pos_in_monitor_rect`] for a window's position and a monitor's rectangle as
+/// winit gives them: on macOS in points, the space its screens share, times the
+/// window's scale and the monitor's own (see [`set_position_on`]).
+fn window_on_monitor(pos: (i32, i32), scale: f64, mon: Rect, mon_scale: f64, macos: bool) -> bool {
+    let unit = |s: f64| if macos { sane_scale(s) } else { 1.0 };
+    let (w, m) = (unit(scale), unit(mon_scale));
+    let px = |v: f64, s: f64| (v / s).round();
+    pos_in_monitor_rect(
+        (px(pos.0.into(), w) as i32, px(pos.1.into(), w) as i32),
+        (px(mon.0.into(), m) as i32, px(mon.1.into(), m) as i32),
+        (px(mon.2.into(), m) as u32, px(mon.3.into(), m) as u32),
+    )
 }
 
 /// Pure resolution core of [`monitor_for_window`], generic over the monitor
@@ -1455,6 +1469,18 @@ mod tests {
         assert!(pos_in_monitor_rect((0, 0), (0, 0), (1920, 1080)));
         assert!(pos_in_monitor_rect((100, 200), (0, 0), (1920, 1080)));
         assert!(pos_in_monitor_rect((1919, 1079), (0, 0), (1920, 1080)));
+    }
+
+    #[test]
+    fn a_macos_window_is_on_the_monitor_that_holds_it_in_points() {
+        // A 1512×982-point Retina screen and a 1× monitor to its right, each
+        // in points times its own scale: the rectangles overlap.
+        let (retina, external) = ((0, 0, 3024, 1964), (1512, 0, 1920, 1080));
+        assert!(!super::window_on_monitor((2400, 200), 1.0, retina, 2.0, true));
+        assert!(super::window_on_monitor((2400, 200), 1.0, external, 1.0, true));
+        assert!(super::window_on_monitor((2400, 200), 2.0, retina, 2.0, true), "1200 points across");
+        // X11: one pixel space, whatever the scales.
+        assert!(super::window_on_monitor((2400, 200), 1.0, retina, 2.0, false));
     }
 
     #[test]
