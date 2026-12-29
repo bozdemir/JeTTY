@@ -577,21 +577,13 @@ fn clip_osc_title(t: String) -> String {
     }
 }
 
-/// Grace window after an app-initiated PTY resize (`App::reflow`) during
-/// which drained output does NOT light an inactive tab's Output dot: the
-/// resize SIGWINCHes every background shell, whose prompt repaint (p10k
-/// repaints unconditionally) would otherwise flag "unseen output" on every
-/// window/font resize — a self-inflicted false positive (F3). Bell is a real
-/// event and is never suppressed.
-const REFLOW_ACTIVITY_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
-
 /// Pure transition for an INACTIVE tab's activity indicator, given what this
 /// drain pass observed. Rules (unit-tested):
 /// * a bell escalates to `Bell` (sticky — later output never downgrades it,
-///   and the reflow grace never masks it) — unless a `Failed` badge, which
+///   and the redraw grace never masks it) — unless a `Failed` badge, which
 ///   outranks it, is already showing;
-/// * output upgrades `None` → `Output`, unless `suppress_output` (the
-///   post-reflow SIGWINCH grace, F3) is active;
+/// * output upgrades `None` → `Output`, unless `suppress_output`: it is a
+///   redraw JeTTY itself caused (`TabMeta::made_redraw`, F3);
 /// * anything else keeps the current state.
 fn next_activity(
     current: jetty_render::TabActivity,
@@ -1402,13 +1394,6 @@ pub struct App {
     /// hence this flag: exactly ONE debounced reflow per VISIBLE transition, at
     /// the final geometry, and never one while hidden.
     reflow_deferred_by_hide: bool,
-    /// When the last app-initiated `reflow()` resized the tabs' PTYs. Drains
-    /// within [`REFLOW_ACTIVITY_GRACE`] of it skip the inactive-tab
-    /// None→Output activity upgrade: the resize SIGWINCHed every background
-    /// shell, and their prompt repaints must not light false "unseen output"
-    /// dots on every window/font resize (F3). Never cleared — it simply ages
-    /// out; read only on the (event-driven) drain path, zero idle cost.
-    reflow_resized_at: Option<std::time::Instant>,
     /// Current font family name (runtime-settable via the font picker).
     font_family: String,
     /// Cached sorted monospace family list (populated once TextLayer is built).
@@ -2507,7 +2492,6 @@ impl App {
             font_logical: FONT_LOGICAL_DEFAULT,
             reflow_pending_at: None,
             reflow_deferred_by_hide: false,
-            reflow_resized_at: None,
             font_family: String::new(),
             font_families: Vec::new(),
             font_scroll_offset: 0,
@@ -5238,6 +5222,7 @@ impl App {
             (cols as f32 * cw).min(65535.0) as u16,
             (rows as f32 * ch).min(65535.0) as u16,
         );
+        dw.tab.meta.made_redraw(std::time::Instant::now());
 
         self.detached.push(dw);
 
@@ -5286,6 +5271,7 @@ impl App {
             self.text.as_ref().map(|t| (cols as f32 * t.cell_size().0).min(65535.0) as u16).unwrap_or(0),
             self.text.as_ref().map(|t| (rows as f32 * t.cell_size().1).min(65535.0) as u16).unwrap_or(0),
         );
+        tab.meta.made_redraw(std::time::Instant::now());
 
         self.tabs.push(tab);
         // The reattached tab becomes the active one. `set_active_tab` closes the
@@ -9396,14 +9382,6 @@ impl App {
         // running total after the loop. Cheap; the rate is derived over ~1s
         // windows in the render path.
         let mut vt_read: u64 = 0;
-        // App-initiated reflow just SIGWINCHed every background shell; their
-        // prompt repaints are about to arrive and are NOT "unseen output" —
-        // suppress the None→Output upgrade for the grace window (F3). One
-        // cheap comparison on the already-non-idle drain path; Bell is real
-        // user-relevant signal and stays through.
-        let suppress_output = self
-            .reflow_resized_at
-            .is_some_and(|t| t.elapsed() < REFLOW_ACTIVITY_GRACE);
         // Run-selection feedback pills produced by this drain pass (refusal /
         // staged). Collected locally (the loop holds `self.tabs` mutably) and
         // surfaced after it; empty on every normal pass.
@@ -9427,9 +9405,12 @@ impl App {
             // sticky (never downgraded by later output); Output only lights a
             // clean tab. Rides the existing event-driven drain — zero idle work.
             let rang = tab.terminal.take_bell();
+            // A redraw JeTTY caused itself — a resize's prompt repaint, a
+            // focus report's — is no output of the program's own (F3): neither
+            // for the watch nor for the unseen-output dot. A bell is real.
+            let suppress_output = tab.meta.redrawing(std::time::Instant::now);
             // Notify on Activity / Silence: output reaches the tab's watch —
-            // one test when none is armed. A resize's prompt repaint is not
-            // output (the dot's reflow grace).
+            // one test when none is armed.
             if tab.meta.watch.armed() && vt_read > read_before && !suppress_output {
                 tab.meta.watch.saw_output(std::time::Instant::now());
             }
@@ -9652,7 +9633,7 @@ impl App {
             dw.ov.note_output();
         }
         // Notify on Activity / Silence (the main drain's hook).
-        if read > 0 && dw.tab.meta.watch.armed() {
+        if read > 0 && dw.tab.meta.watch.armed() && !dw.tab.meta.redrawing(std::time::Instant::now) {
             dw.tab.meta.watch.saw_output(std::time::Instant::now());
         }
         let flood = read >= FLOOD_PACE_BYTES;
@@ -10131,13 +10112,8 @@ impl App {
             self.request_main_paint();
             painted = true;
         }
-        // The taskbar / dock urgency (macOS' only signal), once until focused.
-        if main_fired && !(self.visible && self.main_focused) {
-            if let Some(w) = &self.window {
-                if bell_asks_attention(&mut self.main_attention) {
-                    w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
-                }
-            }
+        if main_fired {
+            self.watch_asks_attention();
         }
         for dw in &mut self.detached {
             let watched = dw.focused && !dw.occluded;
@@ -10158,6 +10134,40 @@ impl App {
         }
         self.tab_watches = any;
         painted
+    }
+
+    /// A main tab's watch fired out of sight: the taskbar / dock urgency
+    /// (macOS' only signal), once until focused.
+    fn watch_asks_attention(&mut self) {
+        if self.visible && self.main_focused {
+            return;
+        }
+        if let Some(w) = &self.window {
+            if bell_asks_attention(&mut self.main_attention) {
+                w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+        }
+    }
+
+    /// The main tabs `exited` close: one the user watches (Notify on Activity /
+    /// Silence) but does not see says so first — its last output and its end
+    /// come in one drain, and the tab was gone before a fired watch was
+    /// reported.
+    fn notify_watched_ended(&mut self, exited: &[usize]) {
+        let (active, main_watching) = (self.active, self.main_user_watching());
+        let mut fired = false;
+        for &i in exited {
+            let watch = self.tabs.get(i).map(|t| t.meta.watch);
+            if watch.is_some_and(|w| w.armed()) && !main_tab_watched(main_watching, i, active) {
+                let ended = crate::tabmeta::WatchFired::Ended;
+                let (summary, body) = crate::notify::watch_text(&self.main_tab_label(i), ended);
+                self.notifier.fire(summary, body);
+                fired = true;
+            }
+        }
+        if fired {
+            self.watch_asks_attention();
+        }
     }
 
     /// Start the main window's event glitch (rate-limited to one per second)
@@ -10375,6 +10385,7 @@ impl App {
         }
         exited.sort_unstable();
         exited.dedup();
+        self.notify_watched_ended(&exited);
         for &i in exited.iter().rev() {
             if i < self.tabs.len() {
                 self.tabs.remove(i);
@@ -10443,6 +10454,7 @@ impl App {
                 (cols as f32 * cw).min(65535.0) as u16,
                 (rows as f32 * ch).min(65535.0) as u16,
             );
+            tab.meta.made_redraw(std::time::Instant::now());
         }
         // Copy-mode's cursor and anchor are old-grid coordinates.
         if let (Some(before), Some(cm), Some(tab)) =
@@ -10450,10 +10462,6 @@ impl App {
         {
             crate::copymode::after_resize(cm, &mut tab.terminal, before);
         }
-        // Every background shell just got a SIGWINCH from US: their prompt
-        // repaints are self-inflicted, not "unseen output" — arm the activity
-        // grace so drain_pty doesn't light false dots on every resize (F3).
-        self.reflow_resized_at = Some(std::time::Instant::now());
         // The grid just reflowed under a possibly-held Ctrl+hover: the cached
         // underline spans are in OLD-grid cell coords and the same (line,col)
         // cell index would skip the lazy recompute — revalidate now, exactly
@@ -14480,6 +14488,7 @@ impl ApplicationHandler<AppEvent> for App {
                         (cols as f32 * cw).min(65535.0) as u16,
                         (rows as f32 * ch).min(65535.0) as u16,
                     );
+                    dw.tab.meta.made_redraw(now);
                     dw.window.request_redraw();
                     painted = true;
                     // Same post-reflow hover revalidation as the main
@@ -15758,6 +15767,13 @@ impl ApplicationHandler<AppEvent> for App {
                 // window; its already-exited child is reaped harmlessly by
                 // `PtySession::Drop`.
                 for i in exited_detached.into_iter().rev() {
+                    // As `notify_watched_ended` for the main tabs.
+                    let dw = &self.detached[i];
+                    if dw.tab.meta.watch.armed() && (!dw.focused || dw.occluded) {
+                        let label = format!("{} (detached)", dw.tab.title);
+                        let (summary, body) = crate::notify::watch_text(&label, crate::tabmeta::WatchFired::Ended);
+                        self.notifier.fire(summary, body);
+                    }
                     self.remove_detached(i);
                 }
                 // Fire "command finished" notifications for OSC 133 completions the
@@ -19543,6 +19559,7 @@ fn report_focus(tab: &mut Tab, focused: bool) {
     if let Some(bytes) = tab.input.focus_report(focused, enabled) {
         let _ = tab.writer.write_all(bytes);
         let _ = tab.writer.flush();
+        tab.meta.made_redraw(std::time::Instant::now());
     }
 }
 
@@ -19585,6 +19602,7 @@ fn write_replies(tab: &mut Tab) {
     let replies = tab.terminal.drain_pty_writes();
     if !replies.is_empty() {
         tab.pty.send_reply(&replies);
+        tab.meta.made_redraw(std::time::Instant::now());
     }
 }
 

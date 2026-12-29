@@ -184,9 +184,30 @@ pub(crate) struct TabMeta {
     pub(crate) toasts: crate::notify::ToastBudget,
     /// "Notify on activity / silence", armed by the user.
     pub(crate) watch: TabWatch,
+    /// Until when output answers JeTTY ([`TabMeta::made_redraw`]).
+    redraw_until: Option<Instant>,
 }
 
+/// How long after JeTTY made a tab's program redraw its output counts as that
+/// redraw.
+const REDRAW_GRACE: Duration = Duration::from_millis(300);
+
 impl TabMeta {
+    /// JeTTY gave the tab's program a reason to redraw — a resize (every shell
+    /// repaints its prompt, p10k unconditionally), a focus report, a
+    /// color-scheme report: what it prints now ([`TabMeta::redrawing`]) is no
+    /// activity of its own. Leaving a tab, or resizing the window, lit its
+    /// unseen-output dot and used up its "Notify on Activity".
+    pub(crate) fn made_redraw(&mut self, now: Instant) {
+        self.redraw_until = Some(now + REDRAW_GRACE);
+    }
+
+    /// Whether output now is such a redraw. (One test once the grace is over.)
+    pub(crate) fn redrawing(&mut self, now: impl FnOnce() -> Instant) -> bool {
+        self.redraw_until = self.redraw_until.filter(|&until| now() < until);
+        self.redraw_until.is_some()
+    }
+
     /// The tab became the visible tab of another window (detach / reattach):
     /// its unseen activity is consumed there. Its color, progress and titles
     /// travel with it.
@@ -207,6 +228,8 @@ pub(crate) enum WatchFired {
     Activity,
     /// The tab printed nothing for this long ("Notify on Silence").
     Silence(Duration),
+    /// The tab's program exited, and the tab closed, with a watch armed.
+    Ended,
 }
 
 /// A tab's one-shot watches: "Notify on Activity" fires on its next output
@@ -419,6 +442,20 @@ pub(crate) fn home_dir() -> Option<&'static Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_right_after_jetty_made_a_program_redraw_is_no_activity() {
+        let mut meta = TabMeta::default();
+        let t = Instant::now();
+        assert!(!meta.redrawing(|| unreachable!("no clock read without a reason")));
+        meta.made_redraw(t);
+        assert!(meta.redrawing(|| t + Duration::from_millis(20)));
+        // A second one starts the grace afresh.
+        meta.made_redraw(t + Duration::from_millis(200));
+        assert!(meta.redrawing(|| t + Duration::from_millis(400)));
+        assert!(!meta.redrawing(|| t + Duration::from_millis(500)), "what comes later is the program's own");
+        assert!(!meta.redrawing(|| unreachable!("over: the clock is left alone")));
+    }
     use jetty_core::ProgressState;
     use std::path::PathBuf;
 
@@ -504,6 +541,7 @@ mod tests {
             fg_retries: 0,
             toasts: Default::default(),
             watch: TabWatch { activity: true, ..Default::default() },
+            redraw_until: None,
         };
         let mut main = vec![TabMeta::default(), tab.clone(), TabMeta::default()];
         let mut detached = crate::detached::take_tab(&mut main, 1).expect("detach");

@@ -141,7 +141,8 @@ kitty's `OSC 99` — with no shell integration. And any tab can be watched: its
 right-click menu (or the palette) has **Notify on Activity** — its next
 output out of sight — and **Notify on Silence** — no output for
 `silence_seconds`; each fires once, the way a finished command does, then
-turns itself off.
+turns itself off. A watched tab that ends out of sight says so. What a program
+redraws because JeTTY resized it, or told it the focus moved, is no activity.
 
 | Key | Default | What it does |
 |---|---|---|

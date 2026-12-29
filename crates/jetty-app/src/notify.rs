@@ -353,9 +353,10 @@ pub fn program_text(label: &str, title: &str, body: &str) -> (String, String) {
     (summary, body.to_string())
 }
 
-/// A fired tab watch's `(summary, body)`: `JeTTY · <tab> — new output` or
-/// `JeTTY · <tab> — quiet for 30s` ([`toast_source`]). The body says the
-/// watch is off now (each one fires once).
+/// A fired tab watch's `(summary, body)`: `JeTTY · <tab> — new output`,
+/// `JeTTY · <tab> — quiet for 30s` or `JeTTY · <tab> — ended`
+/// ([`toast_source`]). The body says the watch is off now (each one fires
+/// once), or that the tab is gone.
 pub(crate) fn watch_text(label: &str, fired: crate::tabmeta::WatchFired) -> (String, String) {
     use crate::tabmeta::WatchFired;
     let source = toast_source(label);
@@ -364,6 +365,7 @@ pub(crate) fn watch_text(label: &str, fired: crate::tabmeta::WatchFired) -> (Str
         WatchFired::Silence(d) => {
             (format!("{source} — quiet for {}", fmt_duration(d)), "Notify on Silence is off now.".to_string())
         }
+        WatchFired::Ended => (format!("{source} — ended"), "Its program exited and the tab closed.".to_string()),
     }
 }
 
@@ -520,6 +522,8 @@ mod tests {
         let (summary, body) = watch_text("Tab 2 · cargo", WatchFired::Activity);
         assert_eq!(summary, "JeTTY · Tab 2 · cargo — new output");
         assert_eq!(body, "Notify on Activity is off now.");
+        let (summary, body) = watch_text("Tab 2 · make", WatchFired::Ended);
+        assert_eq!((summary.as_str(), body.as_str()), ("JeTTY · Tab 2 · make — ended", "Its program exited and the tab closed."));
         let (summary, body) = watch_text("Tab 3", WatchFired::Silence(Duration::from_secs(90)));
         assert_eq!(summary, "JeTTY · Tab 3 — quiet for 1m 30s");
         assert_eq!(body, "Notify on Silence is off now.");
