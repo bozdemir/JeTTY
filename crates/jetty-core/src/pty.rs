@@ -456,6 +456,34 @@ fn program_error(program: &std::ffi::OsStr, err: &str) -> String {
     format!("\"{}\": {why}", program.to_string_lossy())
 }
 
+/// The interpreter the script `cmd` would run names (`#!/usr/bin/python2`)
+/// when there is no such file. Its exec fails then, and a child portable-pty
+/// forked cannot say so: it has closed the pipe that would tell the parent, and
+/// aborts — "process died (Aborted)" in a tab whose launch was told `ok`, and
+/// JeTTY's whole memory handed to the system's core-dump handler.
+#[cfg(unix)]
+fn missing_interpreter(cmd: &CommandBuilder) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let program = Path::new(cmd.get_argv().first()?);
+    let cwd = cmd.get_cwd().map_or(Path::new("/"), Path::new);
+    let runs = |f: &Path| f.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    // Found as portable-pty finds it.
+    let file = if program.as_os_str().as_bytes().contains(&b'/') {
+        Some(cwd.join(program)).filter(|f| runs(f))
+    } else {
+        std::env::split_paths(cmd.get_env("PATH")?).map(|dir| cwd.join(dir).join(program)).find(|f| runs(f))
+    };
+    // The kernel reads as much of the first line.
+    let mut head = Vec::with_capacity(256);
+    std::fs::File::open(file?).ok()?.take(256).read_to_end(&mut head).ok()?;
+    let line = head.strip_prefix(b"#!")?.split(|&b| b == b'\n').next()?;
+    let name = line.split(|&b| b == b' ' || b == b'\t').find(|word| !word.is_empty())?;
+    let name = Path::new(std::ffi::OsStr::from_bytes(name));
+    (!cwd.join(name).exists()).then(|| name.to_string_lossy().into_owned())
+}
+
 /// `Write` adapter handed to the app: forwards buffers to the PTY writer
 /// thread over an unbounded channel, so a caller on the UI thread NEVER blocks
 /// on a full kernel PTY buffer (e.g. pasting into a program that doesn't read
@@ -1393,7 +1421,12 @@ impl PtySession {
             if plan.program.is_none() && !is_executable(shell) {
                 return Err(format!("{shell} is not an executable file"));
             }
-            pair.slave.spawn_command(make_cmd(shell, cwd)).map_err(|e| e.to_string())
+            let cmd = make_cmd(shell, cwd);
+            #[cfg(unix)]
+            if let Some(name) = missing_interpreter(&cmd) {
+                return Err(format!("its interpreter \"{}\" is missing", name.escape_debug()));
+            }
+            pair.slave.spawn_command(cmd).map_err(|e| e.to_string())
         };
 
         // Try each candidate until one actually spawns. A persisted override

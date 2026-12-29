@@ -585,3 +585,37 @@ fn a_program_that_cannot_start_is_a_short_error() {
     assert_eq!(empty.kind(), std::io::ErrorKind::InvalidInput);
     assert!(spawn_program(&[], None).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_script_whose_interpreter_is_missing_is_refused() {
+    // It started, and "died (Aborted)": the child that could not exec it aborted
+    // inside JeTTY's own image, which went to the core-dump handler.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pty-interpreter");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let old = script("old.py", "#! /usr/bin/python-of-1994 -u\nprint 1\n");
+    for argv in [&[old.as_str()][..], &["./old.py", "an argument"]] {
+        let err = spawn_program(argv, Some(dir.clone())).map(|_| ()).unwrap_err().to_string();
+        assert_eq!(err, format!("\"{}\": its interpreter \"/usr/bin/python-of-1994\" is missing", argv[0]));
+    }
+    // One saved with Windows line ends names an interpreter nobody has.
+    let crlf = script("crlf.sh", "#!/bin/sh\r\necho hi\r\n");
+    let err = spawn_program(&[&crlf], None).map(|_| ()).unwrap_err().to_string();
+    assert!(err.ends_with("its interpreter \"/bin/sh\\r\" is missing"), "{err}");
+    // The others run: `env` finds the program itself, and says when it does not.
+    for (name, text) in [("good.sh", "#!/bin/sh\necho RAN\n"), ("env.sh", "#!/usr/bin/env sh\necho RAN\n")] {
+        let pty = spawn_program(&[&script(name, text)], None).unwrap();
+        read_until(&pty, "RAN");
+    }
+    // A shell set to such a script gives way to the next one, as any that
+    // cannot start.
+    let pty = PtySession::spawn(80, 24, 0, 0, Some(old), None, || {}).unwrap();
+    assert!(pty.startup_notices().iter().any(|n| n.contains("old.py")), "{:?}", pty.startup_notices());
+}
