@@ -9915,10 +9915,15 @@ impl App {
         // tabs that never use the feature, so this is one false `is_some()`
         // per drain, same pattern as the take_* hooks above.
         let mut notice = None;
+        // A copy too big to make: the old clipboard text pasted instead, and
+        // nothing said why.
+        if tab.terminal.take_refused_copy() {
+            notice = Some(crate::runsel::Notice { msg: crate::runsel::MSG_COPY_REFUSED, window: None });
+        }
         if tab.pending_inject.is_some() {
             let (wrote, n) = Self::service_pending_inject(tab);
             had |= wrote;
-            notice = n;
+            notice = n.or(notice);
         }
         (had, title_changed, notice, fed)
     }
@@ -13688,7 +13693,9 @@ impl App {
             let (had, _, notice, fed) = Self::drain_one_tab(&mut dw.tab, PTY_DRAIN_BUDGET, until, title_mode);
             let (_, rang) = Self::after_detached_drain(dw, had, fed);
             self.vt_bytes += fed.bytes as u64;
-            (notice, rang)
+            // Shown where the tab is.
+            let id = dw.window.id();
+            (notice.map(|n| crate::runsel::Notice { window: n.window.or(Some(id)), ..n }), rang)
         };
         if let Some(n) = notice {
             self.show_status_pill(n);
@@ -16002,7 +16009,8 @@ impl ApplicationHandler<AppEvent> for App {
                     // and the bell — shared with the render path's drain.
                     let (flood, rang) = Self::after_detached_drain(dw, had, fed);
                     if let Some(n) = notice {
-                        runsel_notices.push(n);
+                        let window = n.window.or(Some(dw.window.id()));
+                        runsel_notices.push(crate::runsel::Notice { window, ..n });
                     }
                     if rang {
                         detached_bells.push(i);

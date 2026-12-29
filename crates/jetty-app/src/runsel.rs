@@ -385,6 +385,10 @@ pub struct Notice {
 pub const MSG_REFUSED: &str =
     "Multi-line run needs bracketed paste — tab opened, paste manually";
 
+/// Pill text when a program's OSC 52 copy was refused for its size
+/// ([`jetty_core::OSC52_MAX_BYTES`]): the clipboard still holds the old text.
+pub const MSG_COPY_REFUSED: &str = "Not copied: a program sent more than 768 KB at once";
+
 /// Pill text when a Type-mode pending landed staged (multiline or truncated):
 /// nothing ran; the user's Enter is the confirmation.
 pub const MSG_STAGED: &str = "Selection staged — review, then press Enter to run";

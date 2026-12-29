@@ -399,15 +399,12 @@ fn long_number(rest: &[u8]) -> bool {
         && rest[1..rest.len().min(3)].iter().all(|&b| b.is_ascii_digit() || csi_transparent(b))
 }
 
-/// Maximum decoded OSC 52 clipboard-copy payload (bytes) that we COMMIT to the
-/// system clipboard. This is NOT a memory guard: alacritty/vte base64-decode and
-/// UTF-8-validate the whole payload into a `String` BEFORE `Event::ClipboardStore`
-/// reaches us, so the transient allocation is bounded by alacritty's own OSC string
-/// buffer (~2 MiB), not by this cap. The cap only gates the COMMIT — a hostile
-/// remote / stray `cat` cannot flood the real clipboard with megabytes — while 100
-/// KiB comfortably covers real "yank a file" use. Also caps the clipboard→PTY reply
-/// when `osc52_allow_paste` is enabled.
-pub const OSC52_MAX_BYTES: usize = 100 * 1024;
+/// The most text (bytes) an OSC 52 copy can carry: what [`OSC_MAX_BYTES`] of
+/// base64 decode to. A larger one is refused — a hostile remote or a stray `cat`
+/// cannot flood the real clipboard with megabytes — and the app told
+/// ([`Terminal::take_refused_copy`]). Also caps the clipboard→PTY reply when
+/// `osc52_allow_paste` is enabled.
+pub const OSC52_MAX_BYTES: usize = OSC_MAX_BYTES as usize / 4 * 3;
 
 /// The answer to an OSC 52 read (`ESC ] 52 ; c ; ?`): the selection's `text`
 /// through alacritty's formatter, capped at [`OSC52_MAX_BYTES`] — or, with
@@ -626,19 +623,14 @@ impl EventListener for EventProxy {
             }
             // OSC 52 COPY: a remote host / tmux / nvim (`"+y`) asked to set a
             // system selection. alacritty already base64-decoded + UTF-8-validated
-            // the payload and only emits this when its `osc52` mode permits copy
+            // the payload — at most [`OSC52_MAX_BYTES`], the scanner refuses a
+            // longer one — and only emits this when its `osc52` mode permits copy
             // (OnlyCopy is JeTTY's default). Coalesce last-wins PER SELECTION; the
             // app commits each on the drain pass — the PRIMARY selection when the
             // request named it (`p`/`s` → `Selection`), else the clipboard.
             Event::ClipboardStore(ty, text) => {
-                // Cap the COMMITTED text (see OSC52_MAX_BYTES): reject an abusive
-                // payload rather than flooding the real clipboard. The transient
-                // decode already happened inside alacritty (bounded by its OSC
-                // buffer), so this is a commit gate, not a memory guard.
-                if text.len() <= OSC52_MAX_BYTES {
-                    push_osc52(&self.clipboard_store, Osc52Target::of(ty), text);
-                    self.clipboard_dirty.store(true, Ordering::Release);
-                }
+                push_osc52(&self.clipboard_store, Osc52Target::of(ty), text);
+                self.clipboard_dirty.store(true, Ordering::Release);
             }
             // OSC 52 PASTE (load): the app running in the PTY asked to READ the
             // system clipboard. Allowed only when the user set
@@ -783,8 +775,8 @@ const APC_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Cap on ONE OSC's payload. vte (built with `std`) buffers an OSC in an
 /// unbounded `Vec` until its terminator, so `printf '\e]0;'; base64 /dev/urandom`
-/// would grow memory without bound. No OSC JeTTY honors needs more: OSC 52's
-/// commit cap is [`OSC52_MAX_BYTES`] decoded (~137 KiB of base64), titles are
+/// would grow memory without bound. No OSC JeTTY honors needs more: it holds a
+/// copy (OSC 52) of 768 KiB, titles are
 /// sanitized to 256 chars, hyperlink URIs are short. Past the cap the scanner
 /// ends the OSC for vte (CAN — dispatching the truncated head, which every
 /// handler above caps or rejects) and DISCARDS the rest up to its terminator,
@@ -881,6 +873,9 @@ enum Scan {
     Decset { cur: u16, hit: u8 },
     /// Inside `ESC ]`, matching the `133;` prefix byte by byte (`n` matched).
     Prefix { n: u8 },
+    /// Inside `ESC ]`, matching an OSC 52's `52;` (`n` matched, ≥ 1), to know a
+    /// copy that overruns the OSC cap from any other OSC that does.
+    CopyPrefix { n: u8 },
     /// Inside `ESC ]`, matching the `9;4;` progress prefix (`n` matched, ≥ 1:
     /// the `9` was read in [`Scan::Prefix`]).
     Prefix94 { n: u8 },
@@ -1497,6 +1492,10 @@ pub struct Terminal {
     /// inflated payloads). Every byte fed earns [`IMAGE_WORK_PER_BYTE`], up to
     /// [`IMAGE_WORK_MAX`]; an image is paid for before it allocates, or dropped.
     image_work: u64,
+    /// The OSC being scanned is an OSC 52; one overran the cap since the app
+    /// last asked ([`Terminal::take_refused_copy`]).
+    osc_copy: bool,
+    copy_refused: bool,
     /// Payload bytes of the OSC being scanned (bounded by `osc_cap`). Persists
     /// across `feed` calls like `scan`.
     osc_len: u32,
@@ -1774,6 +1773,8 @@ impl Terminal {
             kitty_stored_bytes: 0,
             kitty_seq: 0,
             image_work: IMAGE_WORK_MAX,
+            osc_copy: false,
+            copy_refused: false,
             osc_len: 0,
             sync_began: None,
             sync_buffered: 0,
@@ -1841,6 +1842,13 @@ impl Terminal {
             return Vec::new();
         }
         std::mem::take(&mut *self.clipboard_store.lock().unwrap())
+    }
+
+    /// Whether a program's OSC 52 copy was refused since the last call, for
+    /// carrying more than [`OSC52_MAX_BYTES`]: the clipboard still holds what it
+    /// held, which only the app can tell the user.
+    pub fn take_refused_copy(&mut self) -> bool {
+        std::mem::take(&mut self.copy_refused)
     }
 
     /// Take the pending OSC 52 clipboard-PASTE reply formatters: at most one per
@@ -2212,6 +2220,7 @@ impl Terminal {
                         0x5d => {
                             // ']' opens an OSC.
                             self.osc_len = 0;
+                            self.osc_copy = false;
                             Scan::Prefix { n: 0 }
                         }
                         0x50 => Scan::DcsParams { p2: 0, field: 0, inter: false }, // 'P' opens a DCS
@@ -2477,11 +2486,31 @@ impl Terminal {
                         b'9' if n == 0 => self.scan = Scan::Prefix94 { n: 1 },
                         // `7` opens the OSC 777 notification candidate.
                         b'7' if n == 0 => self.scan = Scan::NotifyPrefix { osc: NotifyOsc::Osc777, n: 1 },
+                        // `5`, an OSC 52's.
+                        b'5' if n == 0 => self.scan = Scan::CopyPrefix { n: 1 },
                         // Some other OSC (title/hyperlink/color): skip to its end.
                         _ => self.scan = Scan::Skip,
                     }
                     if !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b) {
                         self.osc_len += 1; // OSC payload as vte buffers it
+                    }
+                    i += 1;
+                }
+                Scan::CopyPrefix { n } => {
+                    const PREFIX: &[u8] = b"52;";
+                    match b {
+                        0x1b => self.scan = Scan::Esc,
+                        0x07 | 0x18 | 0x1a => self.scan = Scan::Ground,
+                        _ if b == PREFIX[n as usize] && n as usize + 1 < PREFIX.len() => {
+                            self.scan = Scan::CopyPrefix { n: n + 1 };
+                        }
+                        _ => {
+                            self.osc_copy = b == PREFIX[n as usize];
+                            self.scan = Scan::Skip;
+                        }
+                    }
+                    if !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b) {
+                        self.osc_len += 1;
                     }
                     i += 1;
                 }
@@ -2969,6 +2998,12 @@ impl Terminal {
     #[inline(never)]
     fn abort_osc(&mut self, bytes: &[u8], start: usize, cut: usize) -> usize {
         self.advance_slice(&bytes[start..cut]);
+        if self.osc_copy {
+            // Half a copy must not pass for the whole: a character base64 does
+            // not have makes vte's handler drop it.
+            self.advance_slice(b"!");
+            self.copy_refused = true;
+        }
         self.advance_slice(b"\x18");
         self.scan = Scan::OscDiscard;
         cut
@@ -11160,30 +11195,35 @@ mod tests {
     }
 
     #[test]
-    fn osc52_copy_under_cap_is_accepted() {
-        // A payload decoding to just UNDER the cap is committed. "AAAA" decodes to 3
-        // zero bytes; 34133 reps → 102399 bytes ≤ OSC52_MAX_BYTES (102400).
-        let reps = 34133;
-        let decoded_len = reps * 3;
-        assert!(decoded_len <= OSC52_MAX_BYTES, "premise: within the cap");
+    fn osc52_copies_up_to_the_osc_cap_and_says_when_one_is_refused() {
+        // A yank of a 120 KiB file over ssh was dropped without a word, at a cap
+        // of 100 KiB; now whatever one OSC may carry arrives. "AAAA" decodes to
+        // 3 zero bytes.
+        let copy = |head: &str, reps: usize| format!("\x1b]{head}{}\x07", "AAAA".repeat(reps));
+        let fits = (OSC_MAX_BYTES as usize - "52;c;".len()) / 4;
+        assert!(fits * 3 > 767 * 1024 && fits * 3 <= OSC52_MAX_BYTES);
         let mut t = Terminal::new(20, 5);
-        let seq = format!("\x1b]52;c;{}\x07", "AAAA".repeat(reps));
-        t.feed(seq.as_bytes());
-        let got = one_copy(&mut t);
-        assert_eq!(got.as_ref().map(|(_, s)| s.len()), Some(decoded_len));
-    }
-
-    #[test]
-    fn osc52_copy_over_cap_is_rejected() {
-        // A payload decoding to OVER the cap is NOT committed (no clipboard flood).
-        // 34134 reps of "AAAA" → 102402 bytes > OSC52_MAX_BYTES (102400).
-        let reps = 34134;
-        let decoded_len = reps * 3;
-        assert!(decoded_len > OSC52_MAX_BYTES, "premise: payload exceeds the cap");
-        let mut t = Terminal::new(20, 5);
-        let seq = format!("\x1b]52;c;{}\x07", "AAAA".repeat(reps));
-        t.feed(seq.as_bytes());
-        assert!(t.take_clipboard_stores().is_empty(), "oversized copy is rejected");
+        for chunk in copy("52;c;", fits).as_bytes().chunks(8192) {
+            t.feed(chunk);
+        }
+        assert_eq!(one_copy(&mut t).map(|(_, s)| s.len()), Some(fits * 3));
+        assert!(!t.take_refused_copy());
+        // One more is refused whole — never committed as far as it got, however
+        // the head aligns the base64 — and the app hears of it once.
+        for head in ["52;c;", "52;;", "52;cp;", "52;ccc;"] {
+            for chunk in copy(head, fits + 2).as_bytes().chunks(8192) {
+                t.feed(chunk);
+            }
+            assert!(t.take_clipboard_stores().is_empty(), "{head}");
+            assert!(t.take_refused_copy() && !t.take_refused_copy(), "{head}");
+        }
+        t.feed(b"\x1b]52;c;aGk=\x07ok");
+        assert_eq!(one_copy(&mut t), Some((Osc52Target::Clipboard, "hi".to_string())), "the next one arrives");
+        assert_eq!(t.snapshot().row_text(0).trim_end(), "ok", "and nothing leaked onto the screen");
+        // Another OSC that overruns the cap is no copy.
+        t.feed(copy("2;", fits + 2).as_bytes());
+        t.feed(copy("5;2;", fits + 2).as_bytes());
+        assert!(!t.take_refused_copy());
     }
 
     #[test]
