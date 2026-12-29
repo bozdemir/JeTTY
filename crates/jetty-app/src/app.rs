@@ -332,6 +332,25 @@ const DROPDOWN_SLIDE_SECS: f32 = 0.15;
 /// when focus genuinely leaves JeTTY.
 const AUTOHIDE_GRACE_MS: u64 = 100;
 
+/// How long after the window was mapped a hide the user asks for waits. The
+/// window manager is still answering the map until then — it reparents the window
+/// into a frame and tells its place — and a hide on its heels has it tear that
+/// frame down while winit measures it: winit 0.30 panics there on X11 ("Failed to
+/// climb window hierarchy"), and every shell goes with JeTTY. F9 mashed on a busy
+/// machine did it. Nobody sees the wait: the window has only just come up.
+const MAP_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// When a hide asked for at `now` happens, if not at once: `mapped_at` is the
+/// last time the window came up, `unmaps` whether hiding unmaps it
+/// (`HideKind::Unmap`; Wayland closes the window, and winit measures nothing).
+fn hide_waits_until(
+    mapped_at: Option<std::time::Instant>,
+    unmaps: bool,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    mapped_at.map(|t| t + MAP_SETTLE).filter(|&d| unmaps && now < d)
+}
+
 /// What decides whether a focus loss schedules the auto-hide, whichever JeTTY
 /// window lost the focus: the main one, a detached one and Settings each had a
 /// copy of the rule, and the copies had drifted apart.
@@ -1320,6 +1339,12 @@ pub struct App {
     /// client's keyboard grab merely hides the focus (`autohide_due`); also
     /// cleared by any explicit visibility change.
     pending_autohide_at: Option<std::time::Instant>,
+    /// When the main window was last mapped: a hide right behind it waits
+    /// (`hide_waits_until`).
+    mapped_at: Option<std::time::Instant>,
+    /// The user's hide that waits for that; the next summon or F9 press takes it
+    /// back. Fired by `about_to_wait`.
+    pending_hide_at: Option<std::time::Instant>,
     /// Wayland: the last move or resize the compositor runs at our request. It
     /// may take the keyboard for it (Mutter does): that `Focused(false)` is no
     /// focus change, and hiding on it closed the terminal under the pointer.
@@ -2512,6 +2537,8 @@ impl App {
             switching_to_detached: false,
             held_key: Default::default(),
             pending_autohide_at: None,
+            mapped_at: None,
+            pending_hide_at: None,
             own_drag: None,
             wayland_warned: false,
             crt_clock: std::time::Instant::now(),
@@ -10820,8 +10847,9 @@ impl App {
     /// what differs by `cause` is spelled out in one place.
     fn hide_main_window(&mut self, cause: HideCause, event_loop: &ActiveEventLoop) {
         self.visible = false;
-        // A hide supersedes any scheduled auto-hide.
+        // A hide supersedes any scheduled one.
         self.pending_autohide_at = None;
+        self.pending_hide_at = None;
         // Rule F0: drop the OS fullscreen state while the window is still MAPPED,
         // BEFORE `set_visible(false)` below.
         let was_fullscreen = self.exit_main_fullscreen_bare();
@@ -11074,6 +11102,12 @@ impl App {
     /// hidden — nothing is killed or suspended.
     fn toggle_visibility(&mut self, event_loop: &ActiveEventLoop) {
         let now = std::time::Instant::now();
+        // Hidden already, for the user: the press before this one hides the
+        // window as soon as its map has settled.
+        if self.pending_hide_at.is_some() {
+            self.set_visibility(true, event_loop);
+            return;
+        }
         // JeTTY is "in front" when ANY of its windows has focus: F9 from the
         // Settings window or a detached window hides, like from the main one.
         // The X server has the last word: this very press's grab "focused" the
@@ -11116,6 +11150,8 @@ impl App {
     }
 
     fn set_visibility_by(&mut self, want: bool, by: SummonBy, event_loop: &ActiveEventLoop) {
+        // The last word counts: a summon takes back a hide that still waits.
+        self.pending_hide_at = None;
         let ask_focus = |win: &Window| {
             if summon_takes_focus(by) {
                 jetty_platform::activate_window(win);
@@ -11176,7 +11212,12 @@ impl App {
         }
         // The hide: one routine, shared with the focus-loss auto-hide.
         if !want {
-            self.hide_main_window(HideCause::User, event_loop);
+            let unmaps =
+                self.window.as_deref().is_some_and(|w| jetty_platform::hide_kind(w) == jetty_platform::HideKind::Unmap);
+            self.pending_hide_at = hide_waits_until(self.mapped_at, unmaps, std::time::Instant::now());
+            if self.pending_hide_at.is_none() {
+                self.hide_main_window(HideCause::User, event_loop);
+            }
             return;
         }
         // JeTTY hid with its last tab (`close_last_tab = "hide"`): this summon
@@ -11379,8 +11420,9 @@ impl App {
             // on macOS the window can take a beat to present, which would
             // otherwise let the whole effect elapse unseen (effectless).
             self.summon_pending = true;
-            self.summon_settle_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+            let mapped = std::time::Instant::now();
+            self.mapped_at = Some(mapped);
+            self.summon_settle_until = Some(mapped + std::time::Duration::from_millis(300));
             // The summon may have placed the window anywhere: re-derive the
             // Dropdown top-flush once; a fresh show is not a "raise", and any
             // earlier auto-hide no longer matters.
@@ -14679,6 +14721,13 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
         }
+        // The user's hide that came right behind the map (`hide_waits_until`).
+        if self.pending_hide_at.is_some_and(|d| std::time::Instant::now() >= d) {
+            self.pending_hide_at = None;
+            if self.visible {
+                self.hide_main_window(HideCause::User, event_loop);
+            }
+        }
         // Deferred focus-loss auto-hide: the grace period elapsed without any
         // JeTTY window regaining focus (which would have cancelled it) — hide,
         // unless the X server says the focus never left (`autohide_due`: one
@@ -15148,6 +15197,10 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(d) = self.pending_autohide_at {
             merge_wake(&mut wake_at, d);
         }
+        // The user's hide that waits for the map to settle (as above).
+        if let Some(d) = self.pending_hide_at {
+            merge_wake(&mut wake_at, d);
+        }
         // The main window's own place, once it stands still (as above).
         if let Some(d) = self.own_place_at {
             merge_wake(&mut wake_at, d);
@@ -15590,8 +15643,9 @@ impl ApplicationHandler<AppEvent> for App {
             // The caret glow (Task 12) is NOT built here: the first frame with
             // the glow enabled builds just the variant it needs (zero cost off).
             self.summon_pending = true;
-            self.summon_settle_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+            let mapped = std::time::Instant::now();
+            self.mapped_at = Some(mapped);
+            self.summon_settle_until = Some(mapped + std::time::Duration::from_millis(300));
         }
 
         // Build the chrome TextLayer (tab bar / menus / overlays / status bar). It
@@ -21443,6 +21497,33 @@ mod close_last_tab_tests {
         let spawn = body.find("if self.tabs.is_empty() && self.new_tab_with_cwd(None)").expect("the fresh tab");
         let show = body.find(" show(win);").expect("the show");
         assert!(spawn < show);
+    }
+
+    /// winit panics when it measures a window whose frame the window manager is
+    /// just tearing down, and every shell goes with JeTTY: a hide never follows
+    /// its map at once on X11.
+    #[test]
+    fn a_hide_right_behind_the_map_waits_for_it() {
+        use super::{hide_waits_until, MAP_SETTLE};
+        let mapped = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(hide_waits_until(Some(mapped), true, mapped + ms(20)), Some(mapped + MAP_SETTLE));
+        assert_eq!(hide_waits_until(Some(mapped), true, mapped + MAP_SETTLE), None, "settled: at once");
+        assert_eq!(hide_waits_until(Some(mapped), false, mapped + ms(20)), None, "Wayland closes the window");
+        assert_eq!(hide_waits_until(None, true, mapped), None);
+    }
+
+    /// Tripwire: a hide that waits is taken back by whatever summons next — F9
+    /// too, for which the window is hidden already — and never outlives a hide.
+    #[test]
+    fn a_waiting_hide_is_taken_back_by_the_next_summon() {
+        let src = include_str!("app.rs");
+        let toggle = body_of(src, "fn toggle_visibility(&mut self");
+        let waiting = toggle.find("if self.pending_hide_at.is_some()").expect("the waiting hide");
+        assert!(waiting < toggle.find("match toggle_action(").expect("the decision"));
+        for head in ["fn set_visibility_by(&mut self", "fn hide_main_window(&mut self"] {
+            assert!(body_of(src, head).contains("self.pending_hide_at = None;"), "{head}");
+        }
     }
 
     /// Tripwire: F9's raise is stamped after the summon it runs. On Wayland that
