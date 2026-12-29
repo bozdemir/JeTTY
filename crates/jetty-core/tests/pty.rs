@@ -277,7 +277,9 @@ fn the_app_hears_of_every_child_a_session_starts() {
     let program = PtySession::spawn_program(80, 24, 0, 0, None, argv, None, Vec::new(), || {}).unwrap();
     for (pty, what) in [(&shell, "a shell"), (&program, "a program")] {
         let out = read_until(pty, "\nDONE");
-        let pid = out.lines().find_map(|l| l.strip_prefix("PID=")?.trim().parse().ok());
+        // The shell's prompt may sit before it, and the echoed command line holds
+        // a `PID=$$` of its own.
+        let pid = out.lines().find_map(|l| l.split_once("PID=")?.1.trim().parse().ok());
         let pid: u32 = pid.unwrap_or_else(|| panic!("no pid:\n{out}"));
         assert!(STARTED.lock().unwrap().contains(&pid), "{what}");
     }
