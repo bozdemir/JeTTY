@@ -11,13 +11,13 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
     Config, Osc52, Term, TermMode, point_to_viewport, viewport_to_point,
 };
-use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -999,6 +999,52 @@ pub enum PromptClick {
     Report { col: usize, row: usize },
     /// Press Left (`right == false`) or Right `count` times.
     Arrows { right: bool, count: usize },
+}
+
+/// How a cell's text looks: its colours and its text attributes.
+fn look(cell: &Cell) -> (Color, Color, Flags) {
+    let attributes =
+        Flags::BOLD | Flags::DIM | Flags::ITALIC | Flags::ALL_UNDERLINES | Flags::INVERSE | Flags::STRIKEOUT;
+    (cell.fg, cell.bg, cell.flags & attributes)
+}
+
+/// Whether `run` — cells of one look on the command line being edited, right
+/// of `before` — may be the shell's suggestion of how the line goes on
+/// (zsh-autosuggestions, fish 3, nushell) rather than typed text. Right at the
+/// end of the typed text accepts one, so a doubt counts as a yes; the cells
+/// hold no better answer. `at_cursor`: the run starts under the cursor; `ends`:
+/// the line's text ends with it.
+fn suggestion_run<'a>(
+    before: Option<&Cell>,
+    at_cursor: bool,
+    mut run: impl Iterator<Item = &'a Cell>,
+    ends: bool,
+) -> bool {
+    let Some(first) = run.next() else { return false };
+    let (fg, _, attributes) = look(first);
+    // Its usual look: the palette's grey, or dim.
+    if matches!(fg, Color::Named(NamedColor::BrightBlack) | Color::Indexed(8)) || attributes.contains(Flags::DIM) {
+        return true;
+    }
+    // Any other look can be the user's choice for it — or a highlighter's for
+    // typed text. A suggestion is the last thing on the line, in a look that is
+    // not the plain one.
+    if !ends || look(first) == look(&Cell::default()) {
+        return false;
+    }
+    if at_cursor {
+        // All there is right of the cursor: typed for sure only where the run
+        // began before it, or at the line's start — no shell suggests anything
+        // for an empty line.
+        return before.is_some_and(|b| look(b) != look(first));
+    }
+    // Behind typed text: a highlighter's looks change between words and hold
+    // blanks only within quotes (and comments); a suggestion goes on
+    // mid-word, and over blanks.
+    let word = |c: char| c.is_alphanumeric();
+    word(first.c) && before.is_some_and(|b| word(b.c))
+        || first.c == ' '
+        || !matches!(first.c, '"' | '\'' | '`' | '$' | '#') && run.any(|c| c.c == ' ' && !c.flags.contains(Flags::WIDE_CHAR_SPACER))
 }
 
 /// The shell command between its prompt mark (`A`) and its completion (`D`) —
@@ -6005,9 +6051,10 @@ impl Terminal {
     /// from the `B` mark through the rows it soft-wraps into. Past a hard
     /// break sits a continuation prompt (zsh's `for>`) that can't be told from
     /// typed text, so nothing moves there. Rightward the presses stop at the
-    /// end of the typed text, a right prompt (zsh's RPROMPT) counting as past
-    /// it: a press too many accepts a zsh-autosuggestion, or rings readline's
-    /// bell. Reads a few rows of the screen, once per click.
+    /// end of the typed text, a right prompt (zsh's RPROMPT) and a suggestion
+    /// (`suggestion_run`) counting as past it: a press too many rings
+    /// readline's bell — or accepts the suggestion, a command nobody typed.
+    /// Reads a few rows of the screen, once per click.
     pub fn prompt_click(&self, row: usize, col: usize) -> Option<PromptClick> {
         let mode = self.term.mode();
         if mode.contains(TermMode::ALT_SCREEN) || !mode.contains(TermMode::SHOW_CURSOR) {
@@ -6026,7 +6073,7 @@ impl Terminal {
         if m.click_events != 0 {
             // A row of the screen: the scrollback has none to name.
             let screen_row = click - self.abs_top;
-            if screen_row >= self.rows as i64 {
+            if !(0..self.rows as i64).contains(&screen_row) {
                 return None;
             }
             let row = if m.click_events == 2 { click - m.prompt } else { screen_row };
@@ -6063,14 +6110,16 @@ impl Terminal {
         // One row: text flush with its right edge, behind two blanks or more
         // and right of the cursor, is a right prompt — a click there is a click
         // past the typed text.
+        let mut stop = (end - b + 1) as usize * cols;
         if end == b {
             if let Some(last) = (start..cols).rev().find(|&k| text(k)).filter(|&k| k + 3 >= cols) {
                 let mut s = last;
                 while s >= start + 2 && !(blank(s - 1) && blank(s - 2)) {
                     s -= 1;
                 }
-                if s >= start + 2 && from < s && to >= s {
-                    to = s - 1;
+                if s >= start + 2 && from < s {
+                    stop = s;
+                    to = to.min(s - 1);
                 }
             }
         }
@@ -6078,6 +6127,19 @@ impl Terminal {
         let (right, count) = if to < from {
             (false, chars(to, from))
         } else {
+            // Not into a suggestion: the runs of one look from the cursor to
+            // the click, up to the first that may be one.
+            let mut k = from;
+            while k < to {
+                let run = (k + 1..stop).find(|&e| look(cell(e)) != look(cell(k))).unwrap_or(stop);
+                let before = (k > start).then(|| cell(k - 1));
+                let ends = (run..stop).take(2).all(blank);
+                if suggestion_run(before, k == from, (k..run).map(cell), ends) {
+                    to = k;
+                    break;
+                }
+                k = run;
+            }
             // Not past the typed text: just after its last char at most.
             let last = (from..=to).rev().find(|&k| text(k))?;
             (true, chars(from, to.min(last + 1)))
@@ -9981,6 +10043,103 @@ mod tests {
         let mut t = typed_prompt(12, "ab cd ef g");
         t.feed(b"\x1b[3G");
         assert_eq!(t.prompt_click(0, 11), right(9));
+    }
+
+    /// zsh-autosuggestions draws the rest of a remembered command right behind
+    /// the typed text, and Right at the end of that text accepts all of it —
+    /// the next Enter ran a command nobody typed. Whatever its colour (the
+    /// plugin's takes any), a click never presses Right past the typed text.
+    #[test]
+    fn a_click_never_accepts_a_suggestion() {
+        // Colour 8 in both spellings, dim; then colours a user may pick.
+        let looks = ["90", "38;5;8", "2", "38;5;60", "38;2;88;110;117", "36", "4", "35;1"];
+        for look in looks {
+            // `git st` in columns 2..8, the cursor behind it at 8.
+            let typed = format!("git st\x1b[{look}matus --short --branch\x1b[0m\x1b[9G");
+            let mut t = typed_prompt(60, &typed);
+            for col in [8, 9, 14, 30, 59] {
+                assert_eq!(t.prompt_click(0, col), None, "{look}: right of the cursor, column {col}");
+            }
+            assert_eq!(t.prompt_click(0, 3), left(5), "{look}: leftward as ever");
+            // The cursor back on the `i`: the typed text, its end, no further.
+            t.feed(b"\x1b[4G");
+            assert_eq!(t.prompt_click(0, 7), right(4), "{look}: onto the last typed char");
+            for col in [8, 14, 30, 59] {
+                assert_eq!(t.prompt_click(0, col), right(5), "{look}: just behind it, column {col}");
+            }
+            // One that starts with a blank, behind a typed word…
+            let mut t = typed_prompt(60, &format!("git\x1b[{look}m status -s\x1b[0m\x1b[6G"));
+            assert_eq!(t.prompt_click(0, 40), None, "{look}");
+            t.feed(b"\x1b[4G");
+            assert_eq!(t.prompt_click(0, 40), right(2), "{look}");
+            // …and one behind a typed blank.
+            let mut t = typed_prompt(60, &format!("git \x1b[{look}mstatus -s\x1b[0m\x1b[7G"));
+            assert_eq!(t.prompt_click(0, 40), None, "{look}");
+            t.feed(b"\x1b[4G");
+            assert_eq!(t.prompt_click(0, 40), right(3), "{look}");
+        }
+        // A right prompt behind it changes nothing — one with a gap of its own
+        // is taken for text up to its last part.
+        for rprompt in ["12:30:05", "main  12:30:05"] {
+            let col = 60 - rprompt.len();
+            let t = typed_prompt(60, &format!("git st\x1b[90matus\x1b[0m\x1b[{col}G{rprompt}\x1b[9G"));
+            for click in [9, 20, 50, 58] {
+                assert_eq!(t.prompt_click(0, click), None, "{rprompt}: column {click}");
+            }
+        }
+        // Wrapped onto the next row.
+        let t = typed_prompt(12, "git st\x1b[90matus --short\x1b[0m\x1b[1;9H");
+        assert_eq!(t.prompt_click(1, 3), None);
+    }
+
+    /// Typed text stays reachable to the right with a syntax highlighter
+    /// (zsh-syntax-highlighting's own colours, a theme's true colours): its
+    /// styles end at words and quotes, a suggestion's doesn't.
+    #[test]
+    fn highlighted_text_right_of_the_cursor_is_still_typed_text() {
+        // `git commit -m "fix the bug"` in columns 2..29, the cursor on the `g`.
+        for (git, quoted) in [("32", "33"), ("38;2;166;227;161", "38;2;249;226;175")] {
+            let line = format!("\x1b[{git}mgit\x1b[0m commit -m \x1b[{quoted}m\"fix the bug\"\x1b[0m\x1b[3G");
+            let mut t = typed_prompt(60, &line);
+            assert_eq!(t.prompt_click(0, 9), right(7), "a plain word");
+            assert_eq!(t.prompt_click(0, 21), right(19), "in the string");
+            assert_eq!(t.prompt_click(0, 50), right(27), "past it: just behind the text");
+            // From within the string: the look left of the cursor is typed.
+            t.feed(b"\x1b[20G");
+            assert_eq!(t.prompt_click(0, 50), right(10));
+        }
+        // An existing path is underlined.
+        let t = typed_prompt(60, "\x1b[32mcat\x1b[39m \x1b[4msrc/main.rs\x1b[24m\x1b[3G");
+        assert_eq!(t.prompt_click(0, 50), right(15));
+        assert_eq!(t.prompt_click(0, 10), right(8));
+        // A one-word command from its start, and from within.
+        let mut t = typed_prompt(60, "\x1b[32mmake\x1b[39m\x1b[3G");
+        assert_eq!(t.prompt_click(0, 50), right(4));
+        t.feed(b"\x1b[5G");
+        assert_eq!(t.prompt_click(0, 50), right(2));
+        // The whole rest in one style from the cursor on is anyone's guess —
+        // typed word or suggestion: nothing moves.
+        let t = typed_prompt(60, "\x1b[32mcat\x1b[39m \x1b[4msrc/main.rs\x1b[24m\x1b[7G");
+        assert_eq!(t.prompt_click(0, 10), None);
+    }
+
+    /// Scrolled up from fish 4's prompt that a background job's output pushed
+    /// into the scrollback: a line there has no row on the screen to report —
+    /// row 0, or a 20-digit one, went to the shell.
+    #[test]
+    fn a_click_in_the_scrollback_is_not_reported() {
+        for events in [1, 2] {
+            let mut t = Terminal::new(20, 4);
+            t.feed(format!("\x1b]133;A;click_events={events}\x07$ ls").as_bytes());
+            for i in 0..8 {
+                t.feed(format!("\r\njob {i}").as_bytes());
+            }
+            assert!(matches!(t.prompt_click(1, 2), Some(PromptClick::Report { .. })), "on the screen");
+            t.scroll_to_offset(4);
+            for row in 0..4 {
+                assert_eq!(t.prompt_click(row, 2), None, "click_events={events}, viewport row {row}");
+            }
+        }
     }
 
     #[test]
