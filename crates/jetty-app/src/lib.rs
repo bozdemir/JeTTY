@@ -447,10 +447,6 @@ fn ipc_command(bytes: &[u8]) -> Option<IpcCommand> {
     }
 }
 
-/// How long the IPC thread waits for a connection's verb (and introduction):
-/// an idle or half-open client (`nc -U`) can't wedge the serial accept loop.
-const IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// How long the IPC thread waits for the event loop to open a requested tab
 /// before it answers `ok` anyway — it opens when the loop gets to it.
 const TAB_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -472,13 +468,13 @@ const IPC_ACCEPT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_se
 /// spun a core until a tab closed.
 fn serve_ipc(
     conns: impl Iterator<Item = std::io::Result<std::os::unix::net::UnixStream>>,
-    mut serve: impl FnMut(IpcCommand, &mut std::os::unix::net::UnixStream) -> bool,
+    mut serve: impl FnMut(IpcCommand, &mut ipc::Conn) -> bool,
     mut pause: impl FnMut(std::time::Duration),
 ) {
     let mut backoff = IPC_ACCEPT_BACKOFF_MIN;
     for conn in conns {
         let mut s = match conn {
-            Ok(s) => s,
+            Ok(s) => ipc::Conn::new(s),
             Err(_) => {
                 pause(backoff);
                 backoff = (backoff * 2).min(IPC_ACCEPT_BACKOFF_MAX);
@@ -486,7 +482,6 @@ fn serve_ipc(
             }
         };
         backoff = IPC_ACCEPT_BACKOFF_MIN;
-        let _ = s.set_read_timeout(Some(IPC_READ_TIMEOUT));
         let mut buf = [0u8; 16];
         // Zero bytes (a bare connect) or a read timeout: no command.
         let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
@@ -829,7 +824,7 @@ pub fn run() {
         let here = me.display.clone();
         std::thread::spawn(move || {
             let mut announced: Option<String> = None;
-            let serve = |cmd, s: &mut std::os::unix::net::UnixStream| {
+            let serve = |cmd, s: &mut ipc::Conn| {
                 let (caller, event, opened) = match cmd {
                     // A tab is heard and checked here, and opened by the event
                     // loop, which says how that went before the launch is
@@ -1114,6 +1109,37 @@ mod ipc_serve_tests {
         let mut got = Vec::new();
         serve_ipc(conns.into_iter(), |c, _| { got.push(c); true }, |_| {});
         assert_eq!(got, [IpcCommand::Toggle]);
+    }
+
+    #[test]
+    fn a_client_that_drips_its_bytes_does_not_hold_the_next_summon() {
+        // Every byte came within the read timeout, so the connection could stay
+        // for hours, and `jetty --toggle` — on Wayland without the shortcuts
+        // portal the only summon — waited behind it.
+        let (server, mut slow) = UnixStream::pair().unwrap();
+        slow.write_all(b"show").unwrap();
+        let dripping = std::thread::spawn(move || {
+            // Ends with the connection: the server hung up.
+            (0..600).take_while(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                slow.write_all(b"x").is_ok()
+            }).count()
+        });
+        let conns = vec![Ok(server), Ok(sent(b"toggle"))];
+        let (t, mut got) = (std::time::Instant::now(), Vec::new());
+        let here = ipc::Display::default();
+        serve_ipc(
+            conns.into_iter(),
+            |c, s| {
+                ipc::greet(s, "0.32.1", &here);
+                got.push((c, t.elapsed()));
+                true
+            },
+            |_| {},
+        );
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [IpcCommand::Show, IpcCommand::Toggle]);
+        assert!(got[1].1 < Duration::from_secs(4), "the toggle waited {:?}", got[1].1);
+        assert!(dripping.join().unwrap() < 600, "it was still sending");
     }
 
     #[test]

@@ -25,6 +25,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Where a JeTTY draws: `$WAYLAND_DISPLAY` and `$DISPLAY` (its screen number
 /// dropped, `:0.0` → `:0`) as the process got them; empty when unset.
@@ -262,11 +263,53 @@ pub(crate) fn introduce(stream: &mut UnixStream, me: &Caller) -> Answer {
     }
 }
 
-/// The primary side, after reading a verb from `stream` (which has a read
-/// timeout): say hello as `version`, hear who called, and answer whether this
-/// JeTTY (on `here`) serves the verb. Returns the caller — `None` for an older
-/// launch or a bare `nc` — and that decision.
-pub(crate) fn greet(stream: &mut UnixStream, version: &str, here: &Display) -> (Option<Caller>, bool) {
+/// How long the primary waits for a connection to say something, and for all it
+/// has to say: an idle or half-open client (`nc -U`) — or one that sends a byte
+/// now and then, which a timeout per read never ends — must not hold the serial
+/// accept loop, and every summon behind it.
+const READ_WAIT: Duration = Duration::from_millis(250);
+const HEAR_WAIT: Duration = Duration::from_millis(500);
+
+/// A launch's connection on the primary's side: every read ends in time.
+pub(crate) struct Conn {
+    stream: UnixStream,
+    /// Longest wait for the next bytes, and when none are read any more.
+    wait: Duration,
+    until: Instant,
+}
+
+impl Conn {
+    pub(crate) fn new(stream: UnixStream) -> Conn {
+        Conn { stream, wait: READ_WAIT, until: Instant::now() + HEAR_WAIT }
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left.min(self.wait)))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// The primary side, after reading a verb from `stream`: say hello as
+/// `version`, hear who called, and answer whether this JeTTY (on `here`) serves
+/// the verb. Returns the caller — `None` for an older launch or a bare `nc` —
+/// and that decision.
+pub(crate) fn greet(stream: &mut Conn, version: &str, here: &Display) -> (Option<Caller>, bool) {
     let caller = hear(stream, version);
     let serve = caller.as_ref().is_none_or(|c| c.display.same_desktop(here));
     let _ = stream.write_all(if serve { b"ok\n" } else { b"elsewhere\n" });
@@ -278,7 +321,7 @@ pub(crate) fn greet(stream: &mut UnixStream, version: &str, here: &Display) -> (
 /// once it opened or not. `None` for the tab: answered already — elsewhere,
 /// or refused (cut short, unreadable, no such directory here). A bare
 /// `echo new-tab | nc -U` asks for a new tab where one starts by default.
-pub(crate) fn hear_tab(stream: &mut UnixStream, version: &str, here: &Display) -> (Option<Caller>, Option<TabRequest>) {
+pub(crate) fn hear_tab(stream: &mut Conn, version: &str, here: &Display) -> (Option<Caller>, Option<TabRequest>) {
     let mut caller = hear(stream, version);
     let tab = match caller.as_mut() {
         None => Ok(TabRequest::default()),
@@ -299,7 +342,7 @@ pub(crate) fn hear_tab(stream: &mut UnixStream, version: &str, here: &Display) -
 
 /// The answer to a `new-tab` ([`hear_tab`]): `ok`, or why the tab could not
 /// be opened.
-pub(crate) fn answer_tab(stream: &mut UnixStream, opened: Result<(), String>) {
+pub(crate) fn answer_tab(stream: &mut Conn, opened: Result<(), String>) {
     match opened {
         Ok(()) => {
             let _ = stream.write_all(b"ok\n");
@@ -311,7 +354,7 @@ pub(crate) fn answer_tab(stream: &mut UnixStream, opened: Result<(), String>) {
 /// Say hello as `version` and hear who called (steps 2 and 3). A tab request
 /// is taken only from an introduction that arrived whole — EOF within
 /// [`INTRO_MAX`]: a command cut short is never run.
-fn hear(stream: &mut UnixStream, version: &str) -> Option<Caller> {
+fn hear(stream: &mut Conn, version: &str) -> Option<Caller> {
     // An older launch has hung up already: the write may fail, and the read
     // below then sees EOF. Either way the verb is served as before.
     let _ = stream.write_all(format!("jetty {version}\n").as_bytes());
@@ -326,7 +369,7 @@ fn hear(stream: &mut UnixStream, version: &str) -> Option<Caller> {
 }
 
 /// `refused <why>\n`: one line of text, at most [`LINE_MAX`] bytes.
-fn refuse(stream: &mut UnixStream, why: &str) {
+fn refuse(stream: &mut Conn, why: &str) {
     let mut line = String::from("refused ");
     for c in why.chars().map(|c| if c.is_control() { ' ' } else { c }) {
         if line.len() + c.len_utf8() >= LINE_MAX {
@@ -382,7 +425,7 @@ mod tests {
     }
 
     /// The primary's side up to the answer: the verb, then [`hear_tab`].
-    fn hear_tab_on(primary: &mut UnixStream, here: &Display) -> Option<TabRequest> {
+    fn hear_tab_on(primary: &mut Conn, here: &Display) -> Option<TabRequest> {
         let mut verb = [0u8; 16];
         let n = primary.read(&mut verb).unwrap();
         assert_eq!(&verb[..n], b"new-tab", "the verb comes alone");
@@ -493,7 +536,7 @@ mod tests {
         let whole = me.encode();
         // The launch stalls mid-request (the read times out): refused.
         let (mut launch, mut primary) = pair();
-        primary.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        primary.wait = Duration::from_millis(100);
         launch.write_all(b"new-tab").unwrap();
         let mut verb = [0u8; 16];
         let _ = primary.read(&mut verb).unwrap();
@@ -516,12 +559,13 @@ mod tests {
         assert_eq!(t.join().unwrap(), "refused the tab request did not arrive whole");
     }
 
-    fn pair() -> (UnixStream, UnixStream) {
-        let (a, b) = UnixStream::pair().unwrap();
-        for s in [&a, &b] {
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        }
-        (a, b)
+    /// A launch's end of a connection and the primary's, patient enough for a
+    /// busy machine.
+    fn pair() -> (UnixStream, Conn) {
+        let (launch, primary) = UnixStream::pair().unwrap();
+        let wait = Duration::from_secs(5);
+        launch.set_read_timeout(Some(wait)).unwrap();
+        (launch, Conn { stream: primary, wait, until: Instant::now() + 4 * wait })
     }
 
     #[test]
