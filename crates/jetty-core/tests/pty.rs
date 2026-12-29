@@ -224,7 +224,7 @@ fn launch_environment_identity_does_not_leak_into_shells() {
     // Activation tokens, the AppImage runtime and another terminal's identity in
     // JeTTY's own environment must not reach its shells — nor a VS Code
     // terminal's git askpass and IPC sockets, a multiplexer's or a Neovim
-    // `:terminal`'s. (Process env is shared by the test binary's threads; these
+    // `:terminal`'s, nor what systemd told JeTTY about its own unit. (Process env is shared by the test binary's threads; these
     // names are inert for other tests.)
     let leaks = [
         ("XDG_ACTIVATION_TOKEN", "stale-token"),
@@ -240,6 +240,9 @@ fn launch_environment_identity_does_not_leak_into_shells() {
         ("ZELLIJ_SESSION_NAME", "main"),
         ("NVIM", "/run/user/1000/nvim.123.0"),
         ("XTERM_VERSION", "XTerm(390)"),
+        ("INVOCATION_ID", "8f14e45fceea167a5a36dedd4bea2543"),
+        ("JOURNAL_STREAM", "9:123456"),
+        ("MEMORY_PRESSURE_WATCH", "/sys/fs/cgroup/user.slice/jetty.service/memory.pressure"),
     ];
     for (k, v) in leaks {
         std::env::set_var(k, v);
@@ -256,6 +259,28 @@ fn launch_environment_identity_does_not_leak_into_shells() {
     }
     assert!(out.lines().any(|l| l.starts_with("JETTY_BIN=")), "JETTY_BIN missing:\n{out}");
     assert!(out.lines().any(|l| l.starts_with("TERM_PROGRAM=jetty")), "TERM_PROGRAM:\n{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_app_hears_of_every_child_a_session_starts() {
+    // The app gives each tab's child a systemd scope of its own; a way to open a
+    // tab that forgot it would leave that tab in JeTTY's unit.
+    static STARTED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    jetty_core::on_child_spawned(|pid| STARTED.lock().unwrap().push(pid));
+    let shell = spawn_sh(None);
+    {
+        use std::io::Write;
+        shell.writer().write_all(b"echo PID=$$; echo DONE\n").unwrap();
+    }
+    let argv = ["/bin/sh", "-c", "echo PID=$$; echo DONE"].map(std::ffi::OsString::from).to_vec();
+    let program = PtySession::spawn_program(80, 24, 0, 0, None, argv, None, Vec::new(), || {}).unwrap();
+    for (pty, what) in [(&shell, "a shell"), (&program, "a program")] {
+        let out = read_until(pty, "\nDONE");
+        let pid = out.lines().find_map(|l| l.strip_prefix("PID=")?.trim().parse().ok());
+        let pid: u32 = pid.unwrap_or_else(|| panic!("no pid:\n{out}"));
+        assert!(STARTED.lock().unwrap().contains(&pid), "{what}");
+    }
 }
 
 #[cfg(unix)]

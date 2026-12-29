@@ -22,8 +22,8 @@ pub use fuzzy::{fuzzy_match, FuzzyMatch};
 pub use hints::{HintToken, TokenKind};
 pub use notification::ProgramNotification;
 pub use pty::{
-    hide_from_shells, self_exe, set_advertised_version, shell_injection_env, uninherited_env, Drained, PtySession,
-    SelfExe, ShellInjection,
+    hide_from_shells, on_child_spawned, self_exe, set_advertised_version, shell_injection_env, uninherited_env,
+    Drained, PtySession, SelfExe, ShellInjection,
 };
 pub use sixel::{decode_sixel, InlineImage, SixelCaps, SixelImage, SIXEL_CAPS};
 pub use snapshot::{

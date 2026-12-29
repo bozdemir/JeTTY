@@ -39,6 +39,9 @@ pub mod palette;
 mod portal_hotkey;
 mod shell_integration;
 mod tabmeta;
+/// Each tab in a systemd scope of its own (Linux).
+#[cfg(target_os = "linux")]
+mod tabscope;
 mod tabstrip;
 /// Settings controls as data (the panel's descriptor table). Public so the
 /// `jetty-shot` self-test builds the SAME panel content the app shows.
@@ -574,6 +577,8 @@ pub fn run() {
     // Advertise the real release version to spawned shells (`$JETTY` /
     // `$TERM_PROGRAM_VERSION`); jetty-core alone only knows its placeholder.
     jetty_core::set_advertised_version(version);
+    #[cfg(target_os = "linux")]
+    jetty_core::on_child_spawned(tabscope::own_scope);
     // A relative `JETTY_CONFIG_DIR` becomes the absolute folder it names here,
     // before the IPC socket is named after it and the shells inherit it.
     config::Config::pin_dir_env();

@@ -25,6 +25,17 @@ pub(crate) fn advertised_version() -> String {
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
+/// What the app does with every child a session starts ([`on_child_spawned`]).
+static CHILD_SPAWNED: OnceLock<fn(u32)> = OnceLock::new();
+
+/// Call `hook` with the PID of every shell or program a [`PtySession`] starts
+/// from now on, right after it did (call once at startup; the headless shot and
+/// tests have none). It runs on the thread that opens the tab: it must not
+/// block.
+pub fn on_child_spawned(hook: fn(u32)) {
+    let _ = CHILD_SPAWNED.set(hook);
+}
+
 /// Ceiling on REPLY bytes queued to a session's writer thread but not yet
 /// written to the fd, past which further replies are dropped
 /// ([`PtySession::send_reply`]). Normal use never approaches this: the writer
@@ -841,6 +852,16 @@ const INHERITED_ENV_DENYLIST: &[&str] = &[
     // in that Neovim).
     "NVIM",
     "NVIM_LISTEN_ADDRESS",
+    // systemd's description of the unit JeTTY itself runs in, which its tabs
+    // leave (the app moves each to a scope of its own): that unit's journal,
+    // invocation and memory pressure are not the shell's.
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "MANAGERPIDFDID",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
     // A multiplexer JeTTY was started under: JeTTY's shells are NOT inside it,
     // so `tmux`/`screen`/`zellij` commands must not target the outer session.
     "TMUX",
@@ -1429,6 +1450,9 @@ impl PtySession {
             }
         };
         let started = Instant::now();
+        if let (Some(hook), Some(pid)) = (CHILD_SPAWNED.get(), child.process_id()) {
+            hook(pid);
+        }
         drop(pair.slave);
         // A start directory that could not be entered is not silent either.
         let startup_notices: Vec<String> = cwd_notice.into_iter().collect();
