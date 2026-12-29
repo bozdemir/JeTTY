@@ -211,7 +211,12 @@ end
 /// first prompt — after `.zshrc`, so powerlevel10k's instant prompt and
 /// oh-my-zsh run first, unchanged — unless the rc line loaded it already.
 /// Hooks the snippet adds then run from the next prompt, so it marks this one
-/// itself. Quoted like kitty's: an alias from `/etc/zshenv` can't change it.
+/// itself; it loads under zsh's own options, whatever the user's `.zshrc` set
+/// (`ksh_arrays` dropped their other prompt hooks, `err_exit` ended the shell).
+/// Two things zsh does before it reads a `.zshenv` went by our `ZDOTDIR`, and
+/// are done again without it: a system zshenv that gives `ZDOTDIR` a default,
+/// and the first-run setup a user with no startup file is offered.
+/// Quoted like kitty's: an alias from `/etc/zshenv` can't change it.
 pub const ZSH_ENV: &str = r#"# JeTTY: zsh shell integration with no line in your rc file
 # (shell_integration = "auto"; "off" in JeTTY's config.toml turns it off).
 if [[ -n "${JETTY_ZSH_ZDOTDIR+X}" ]]; then
@@ -219,16 +224,29 @@ if [[ -n "${JETTY_ZSH_ZDOTDIR+X}" ]]; then
   'builtin' 'unset' 'JETTY_ZSH_ZDOTDIR'
 else
   'builtin' 'unset' 'ZDOTDIR'
+  # The system's zshenv ran before this file: its default for ZDOTDIR found ours.
+  for _jetty_file in /etc/zsh/zshenv /etc/zshenv; do
+    [[ -r "$_jetty_file" && "$(<$_jetty_file)" == *ZDOTDIR* ]] || continue
+    'builtin' 'source' '--' "$_jetty_file"
+    break
+  done
 fi
 {
+  'builtin' 'typeset' _jetty_file=${ZDOTDIR-$HOME}
+  # zsh offers its first-run setup to a user with no startup file, but found
+  # this one: load its module again, which looks for them itself.
+  [[ -e "$_jetty_file/.zshrc" || -e "$_jetty_file/.zshenv" || -e "$_jetty_file/.zprofile" || -e "$_jetty_file/.zlogin" ]] ||
+    { 'builtin' 'zmodload' -s 'zsh/newuser' && 'builtin' 'zmodload' -u 'zsh/newuser' }
   # zsh reads $ZDOTDIR/.zshenv, else ~/.zshenv, when it is readable.
-  'builtin' 'typeset' _jetty_file=${ZDOTDIR-$HOME}"/.zshenv"
+  _jetty_file+="/.zshenv"
   [[ ! -r "$_jetty_file" ]] || 'builtin' 'source' '--' "$_jetty_file"
 } always {
   if [[ -o 'interactive' ]]; then
     # jetty.zsh, beside this directory.
     'builtin' 'typeset' -g _jetty_zsh_file="${${(%):-%x}:A:h:h}/jetty.zsh"
     _jetty_zsh_load() {
+      'builtin' 'emulate' -L zsh
+      'builtin' 'setopt' 'no_err_exit' 'no_err_return'
       precmd_functions=(${precmd_functions:#_jetty_zsh_load})
       'builtin' 'unfunction' '_jetty_zsh_load'
       # Loaded by the rc line already: its hooks mark this prompt.
@@ -488,7 +506,8 @@ mod tests {
 
     /// [`run_snippet_in_pty`], but the snippet is the scratch HOME's rc file
     /// (`.bashrc`, `$ZDOTDIR/.zshrc`) — loaded at startup, before any command,
-    /// as in real use — so `args` must not suppress rc files.
+    /// as in real use — so `args` must not suppress rc files. An empty one is
+    /// not written: a new user's home.
     #[cfg(unix)]
     fn run_rc_in_pty(shells: &[&str], args: &[&str], term: &str, snippet: &str, script: &str) -> Option<String> {
         run_in_pty(shells, args, term, snippet, script, Load::Rc, &[])
@@ -536,7 +555,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("snippet");
         std::fs::write(&path, snippet).unwrap();
-        if load != Load::Typed {
+        if load != Load::Typed && !snippet.is_empty() {
             std::fs::write(dir.join(".bashrc"), snippet).unwrap();
             std::fs::write(dir.join(".zshrc"), snippet).unwrap();
         }
@@ -974,6 +993,63 @@ mod tests {
             assert!(text.contains(&format!("OPT=[{want}]")), "{setup:?}: {text:?}");
             assert!(!text.contains("\x1b]133;"), "no marks of ours under p10k: {text:?}");
         }
+    }
+
+    /// The snippet loads under zsh's own options, not the user's: with
+    /// `ksh_arrays` it dropped every other prompt hook after the first prompt,
+    /// with `err_exit` the shell ended before it. Theirs are back after it.
+    #[cfg(unix)]
+    #[test]
+    fn auto_zsh_loads_whatever_options_the_user_set() {
+        let hook = "mine() { print -r -- \"<MINE>\" }\nprecmd_functions+=(mine)\n";
+        for options in ["ksh_arrays", "err_exit", "err_return", "sh_word_split no_unset glob_subst"] {
+            let rc = format!("{hook}setopt {options}\n");
+            let last = options.split(' ').next_back().unwrap();
+            let script = format!("true\n[[ -o {last} ]] && print KEPT\nexit\n");
+            let Some(text) = run_injected_in_pty(ZSHES, &["-i"], "xterm-256color", &rc, &script) else {
+                eprintln!("no zsh — skipped");
+                return;
+            };
+            assert_eq!(text.matches("<MINE>").count(), 3, "at every prompt ({options}): {text:?}");
+            assert_eq!(text.matches("\x1b]133;A\x07").count(), 3, "and ours ({options}): {text:?}");
+            assert!(text.contains("KEPT\r\n"), "{options}: {text:?}");
+        }
+    }
+
+    /// What zsh does before it reads a `.zshenv` looked at our `ZDOTDIR` and
+    /// happens again without it: a system zshenv's default for `ZDOTDIR` (the
+    /// user's whole setup was skipped), and the first-run setup zsh offers a
+    /// user with no startup files — where it offers it (not to root).
+    #[cfg(unix)]
+    #[test]
+    fn auto_zsh_redoes_what_the_zdotdir_of_ours_hid() {
+        let root = private_root("zdotdir");
+        let system = root.join("zshenv");
+        std::fs::create_dir_all(root.join("ours")).unwrap();
+        std::fs::create_dir_all(root.join("theirs")).unwrap();
+        std::fs::write(root.join("theirs/.zshrc"), "print -r -- THEIR-RC\n").unwrap();
+        let env = ZSH_ENV.replace("/etc/zsh/zshenv /etc/zshenv", system.to_str().unwrap());
+        assert!(env.contains("/zshenv; do"), "the system's file is the scratch one");
+        std::fs::write(root.join("ours/.zshenv"), env).unwrap();
+        let ours = root.join("ours").to_str().unwrap().to_string();
+        let theirs = root.join("theirs").to_str().unwrap().to_string();
+        for default in ["export ZDOTDIR=${ZDOTDIR:=THEIRS}", "[[ -n $ZDOTDIR ]] || export ZDOTDIR=THEIRS"] {
+            std::fs::write(&system, default.replace("THEIRS", &theirs)).unwrap();
+            let vars = [("ZDOTDIR", ours.as_str())];
+            let script = "print -r -- \"Z=$ZDOTDIR.\"\nexit\n";
+            let Some(text) = run_in_pty(ZSHES, &["-i"], "xterm-256color", "true\n", script, Load::Typed, &vars) else {
+                eprintln!("no zsh — skipped");
+                return;
+            };
+            assert!(text.contains("THEIR-RC") && text.contains(&format!("Z={theirs}.")), "{default}: {text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        let offered = |text: String| text.contains("zsh-newuser-install");
+        let plain = run_rc_in_pty(ZSHES, &["-i"], "xterm-256color", "", "q\nexit\n").unwrap();
+        let ours = run_injected_in_pty(ZSHES, &["-i"], "xterm-256color", "", "q\nexit\n").unwrap();
+        assert!(ours.contains("\x1b]133;A\x07"), "and the snippet still loads: {ours:?}");
+        assert_eq!(offered(ours), offered(plain));
     }
 
     /// `shell_integration = "auto"`, bash: the startup files bash would have
